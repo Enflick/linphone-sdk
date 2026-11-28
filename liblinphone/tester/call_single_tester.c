@@ -6952,6 +6952,119 @@ static void call_logs_if_no_db_set(void) {
 #endif
 }
 
+#ifndef HAVE_DB_STORAGE
+/* A core with no account that listens on a random local UDP port, for direct calls that need no SIP server. */
+static LinphoneCoreManager *direct_udp_core_manager_new(void) {
+	LinphoneCoreManager *mgr = linphone_core_manager_create("empty_rc");
+	LinphoneSipTransports tr = {0};
+	tr.udp_port = LC_SIP_TRANSPORT_RANDOM;
+	linphone_core_set_sip_transports(mgr->lc, &tr);
+	linphone_core_enable_ipv6(mgr->lc, FALSE);
+	linphone_core_manager_start(mgr, FALSE);
+	linphone_core_set_network_reachable(mgr->lc, TRUE);
+	return mgr;
+}
+
+static LinphoneAddress *direct_udp_core_manager_address(LinphoneCoreManager *mgr) {
+	LinphoneSipTransports tr;
+	LinphoneAddress *addr = linphone_address_new("sip:127.0.0.1;transport=udp");
+	linphone_core_get_sip_transports_used(mgr->lc, &tr);
+	linphone_address_set_port(addr, tr.udp_port);
+	return addr;
+}
+#endif
+
+static void call_logs_find_skips_log_without_call_id(void) {
+#ifndef HAVE_DB_STORAGE
+	LinphoneCoreManager *marie = direct_udp_core_manager_new();
+	LinphoneCoreManager *pauline = direct_udp_core_manager_new();
+	LinphoneAddress *marie_addr = direct_udp_core_manager_address(marie);
+	LinphoneAddress *pauline_addr = direct_udp_core_manager_address(pauline);
+	LinphoneNatPolicy *nat_policy;
+	LinphoneCall *call;
+	LinphoneCallLog *found;
+	LinphoneCallLog *older_log = NULL;
+	LinphoneCallLog *newest_log = NULL;
+	const bctbx_list_t *logs;
+	char *older_call_id = NULL;
+
+	/* (a) A call that gets a Call-ID and ends normally. */
+	call = linphone_core_invite_address(marie->lc, pauline_addr);
+	BC_ASSERT_PTR_NOT_NULL(call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 1)))
+		goto end;
+	linphone_call_accept(linphone_core_get_current_call(pauline->lc));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 1));
+	end_call(marie, pauline);
+
+	/* (b) An outgoing call that ends before its INVITE goes out: ICE gathering waits for a STUN server that never
+	 * answers, so the INVITE is never built and the call log gets no Call-ID. */
+	nat_policy = linphone_core_create_nat_policy(marie->lc);
+	linphone_nat_policy_enable_stun(nat_policy, TRUE);
+	linphone_nat_policy_enable_ice(nat_policy, TRUE);
+	linphone_nat_policy_set_stun_server(nat_policy, "127.0.0.1:9");
+	linphone_core_set_nat_policy(marie->lc, nat_policy);
+	linphone_nat_policy_unref(nat_policy);
+
+	call = linphone_core_invite_address(marie->lc, pauline_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(call)) goto end;
+	BC_ASSERT_EQUAL(linphone_call_get_state(call), LinphoneCallOutgoingInit, int, "%d");
+	linphone_call_terminate(call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallReleased, 2));
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallIncomingReceived, 1, int, "%d");
+	linphone_core_set_nat_policy(marie->lc, NULL);
+
+	logs = linphone_core_get_call_logs(marie->lc);
+	if (!BC_ASSERT_TRUE(bctbx_list_size(logs) == 2)) goto end;
+	/* The list holds the newest log first. */
+	newest_log = (LinphoneCallLog *)bctbx_list_nth_data(logs, 0);
+	older_log = (LinphoneCallLog *)bctbx_list_nth_data(logs, 1);
+	BC_ASSERT_PTR_NULL(linphone_call_log_get_call_id(newest_log));
+	if (!BC_ASSERT_PTR_NOT_NULL(linphone_call_log_get_call_id(older_log))) goto end;
+	BC_ASSERT_TRUE(linphone_call_log_get_start_date(newest_log) >= linphone_call_log_get_start_date(older_log));
+	older_call_id = bctbx_strdup(linphone_call_log_get_call_id(older_log));
+
+	/* (c) Both lookups skip the log with no Call-ID and find the older log behind it. */
+	found = linphone_core_find_call_log(marie->lc, older_call_id, 5);
+	BC_ASSERT_PTR_EQUAL(found, older_log);
+	if (found) linphone_call_log_unref(found);
+	found = linphone_core_find_call_log_from_call_id(marie->lc, older_call_id);
+	BC_ASSERT_PTR_EQUAL(found, older_log);
+	if (found) linphone_call_log_unref(found);
+
+	found = linphone_core_find_call_log(marie->lc, "unknown-call-id@127.0.0.1", 5);
+	BC_ASSERT_PTR_NULL(found);
+	if (found) linphone_call_log_unref(found);
+	found = linphone_core_find_call_log_from_call_id(marie->lc, "unknown-call-id@127.0.0.1");
+	BC_ASSERT_PTR_NULL(found);
+	if (found) linphone_call_log_unref(found);
+
+	found = linphone_core_find_call_log(marie->lc, NULL, 5);
+	BC_ASSERT_PTR_NULL(found);
+	if (found) linphone_call_log_unref(found);
+	found = linphone_core_find_call_log_from_call_id(marie->lc, NULL);
+	BC_ASSERT_PTR_NULL(found);
+	if (found) linphone_call_log_unref(found);
+
+	/* (d) An incoming call gets through: its INVITE makes the core look up the call logs. */
+	call = linphone_core_invite_address(pauline->lc, marie_addr);
+	BC_ASSERT_PTR_NOT_NULL(call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallIncomingReceived, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallOutgoingRinging, 1));
+	end_call(pauline, marie);
+
+end:
+	if (older_call_id) bctbx_free(older_call_id);
+	linphone_address_unref(marie_addr);
+	linphone_address_unref(pauline_addr);
+	linphone_core_manager_destroy(marie);
+	linphone_core_manager_destroy(pauline);
+#else
+	BC_PASS("This test needs no database to run");
+#endif
+}
+
 static void call_logs_migrate(void) {
 	LinphoneCoreManager *laure = linphone_core_manager_new("laure_call_logs_rc");
 	size_t i = 0;
@@ -9166,6 +9279,7 @@ static test_t call2_tests[] = {
     TEST_NO_TAG("Call with generic NACK RTCP feedback", call_with_generic_nack_rtcp_feedback),
     TEST_NO_TAG("Call with complex late offering", call_with_complex_late_offering),
     TEST_NO_TAG("Call log working if no db set", call_logs_if_no_db_set),
+    TEST_NO_TAG("Call log lookup skips a log with no Call-ID", call_logs_find_skips_log_without_call_id),
     TEST_NO_TAG("Call log storage migration from rc to db", call_logs_migrate),
     TEST_NO_TAG("Call log storage in sqlite database", call_logs_sqlite_storage),
     TEST_NO_TAG("Call with custom RTP Modifier", call_with_custom_rtp_modifier),
