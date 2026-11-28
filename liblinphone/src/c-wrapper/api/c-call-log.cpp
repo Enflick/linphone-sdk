@@ -439,9 +439,14 @@ LinphoneCallLog *linphone_core_find_call_log(LinphoneCore *lc, const char *call_
 	long i;
 	bctbx_list_t *item;
 
+	if (call_id == NULL) return NULL;
+
 	for (item = lc->call_logs, i = 0; item != NULL && (limit < 1 || i < limit); item = bctbx_list_next(item), i++) {
 		LinphoneCallLog *call_log = reinterpret_cast<LinphoneCallLog *>(bctbx_list_get_data(item));
-		if ((strcmp(linphone_call_log_get_call_id(call_log), call_id) == 0)) return linphone_call_log_ref(call_log);
+		const char *log_call_id = linphone_call_log_get_call_id(call_log);
+		// A call that ended before its INVITE was sent has no Call-ID.
+		if (log_call_id == NULL || log_call_id[0] == '\0') continue;
+		if ((strcmp(log_call_id, call_id) == 0)) return linphone_call_log_ref(call_log);
 	}
 
 	return NULL;

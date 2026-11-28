@@ -578,6 +578,34 @@ static int belle_sip_dialog_process_response_100rel(belle_sip_dialog_t *obj, bel
 }
 
 /*
+ * Sends, statelessly, the ACK for a 2xx to the given INVITE received after the dialog was terminated.
+ * The dialog's own ACK can't be used: it may belong to a later INVITE of the dialog.
+ */
+static void belle_sip_dialog_send_ack_for_stale_200ok(belle_sip_dialog_t *obj,
+                                                      belle_sip_request_t *invite,
+                                                      belle_sip_response_t *resp) {
+	belle_sip_header_cseq_t *cseq = belle_sip_message_get_header_by_type(resp, belle_sip_header_cseq_t);
+	belle_sip_request_t *ack;
+	const belle_sip_list_t *aut;
+	const belle_sip_list_t *prx_aut;
+
+	if (!cseq) return;
+	ack = create_request(obj, "ACK", TRUE);
+	if (!ack) return;
+	belle_sip_object_ref(ack);
+	belle_sip_message_set_header(BELLE_SIP_MESSAGE(ack), BELLE_SIP_HEADER(belle_sip_header_cseq_create(
+	                                                         belle_sip_header_cseq_get_seq_number(cseq), "ACK")));
+	/* As in belle_sip_dialog_create_ack(), repeat the INVITE's credentials. */
+	aut = belle_sip_message_get_headers(BELLE_SIP_MESSAGE(invite), "Authorization");
+	prx_aut = belle_sip_message_get_headers(BELLE_SIP_MESSAGE(invite), "Proxy-Authorization");
+	if (aut) belle_sip_message_add_headers(BELLE_SIP_MESSAGE(ack), aut);
+	if (prx_aut) belle_sip_message_add_headers(BELLE_SIP_MESSAGE(ack), prx_aut);
+	belle_sip_request_set_dialog(ack, NULL);
+	belle_sip_provider_send_request(obj->provider, ack);
+	belle_sip_object_unref(ack);
+}
+
+/*
  * return 0 if message should be delivered to the next listener, otherwise, its a retransmision, just keep it
  * */
 int belle_sip_dialog_update(belle_sip_dialog_t *obj, belle_sip_transaction_t *transaction, int as_uas) {
@@ -600,6 +628,16 @@ int belle_sip_dialog_update(belle_sip_dialog_t *obj, belle_sip_transaction_t *tr
 	if (resp) code = belle_sip_response_get_status_code(resp);
 
 	if (obj->state == BELLE_SIP_DIALOG_TERMINATED && is_invite && !as_uas && code >= 200 && code < 300) {
+		if (obj->previous_state == BELLE_SIP_DIALOG_CONFIRMED) {
+			/* The dialog was confirmed and then terminated, so this 2xx is a stale retransmission. Reviving the dialog
+			 * would let it be deleted a second time, which drops the provider's reference twice. Acknowledge the 2xx
+			 * (RFC 3261 13.2.2.4) so that the far end stops retransmitting it, and absorb it. */
+			belle_sip_message("Dialog [%p]: stale 200 OK for invite received after termination, sending ACK without "
+			                  "reviving the dialog.",
+			                  obj);
+			belle_sip_dialog_send_ack_for_stale_200ok(obj, req, resp);
+			return 1;
+		}
 		belle_sip_message("Dialog [%p]: exhumed because a 200 OK for invite is received.", obj);
 		obj->state = BELLE_SIP_DIALOG_CONFIRMED;
 	}
