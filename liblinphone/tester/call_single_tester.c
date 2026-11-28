@@ -6952,7 +6952,6 @@ static void call_logs_if_no_db_set(void) {
 #endif
 }
 
-#ifndef HAVE_DB_STORAGE
 /* A core with no account that listens on a random local UDP port, for direct calls that need no SIP server. */
 static LinphoneCoreManager *direct_udp_core_manager_new(void) {
 	LinphoneCoreManager *mgr = linphone_core_manager_create("empty_rc");
@@ -6972,7 +6971,6 @@ static LinphoneAddress *direct_udp_core_manager_address(LinphoneCoreManager *mgr
 	linphone_address_set_port(addr, tr.udp_port);
 	return addr;
 }
-#endif
 
 static void call_logs_find_skips_log_without_call_id(void) {
 #ifndef HAVE_DB_STORAGE
@@ -7063,6 +7061,307 @@ end:
 #else
 	BC_PASS("This test needs no database to run");
 #endif
+}
+
+/* Copies the first "<name>: ..." header line of a SIP message, CRLF included, or returns an empty string. */
+static char *sip_message_copy_header_line(const char *msg, const char *name) {
+	char *prefix = bctbx_strdup_printf("\r\n%s:", name);
+	const char *start = strstr(msg, prefix);
+	const char *end;
+	char *line;
+	bctbx_free(prefix);
+	if (!start) return bctbx_strdup("");
+	start += 2;
+	end = strstr(start, "\r\n");
+	if (!end) return bctbx_strdup("");
+	line = bctbx_malloc((size_t)(end - start) + 3);
+	memcpy(line, start, (size_t)(end - start) + 2);
+	line[(end - start) + 2] = '\0';
+	return line;
+}
+
+/* Answers a request received on a raw UDP socket with the given status line. */
+static void sip_socket_answer_request(
+    bctbx_socket_t sock, const char *request, const char *status_line, const struct sockaddr *to, socklen_t tolen) {
+	char *via = sip_message_copy_header_line(request, "Via");
+	char *from = sip_message_copy_header_line(request, "From");
+	char *to_hdr = sip_message_copy_header_line(request, "To");
+	char *call_id = sip_message_copy_header_line(request, "Call-ID");
+	char *cseq = sip_message_copy_header_line(request, "CSeq");
+	char *response = bctbx_strdup_printf("SIP/2.0 %s\r\n%s%s%s%s%sContent-Length: 0\r\n\r\n", status_line, via, from,
+	                                     to_hdr, call_id, cseq);
+	bctbx_sendto(sock, response, strlen(response), 0, to, tolen);
+	bctbx_free(response);
+	bctbx_free(via);
+	bctbx_free(from);
+	bctbx_free(to_hdr);
+	bctbx_free(call_id);
+	bctbx_free(cseq);
+}
+
+/*
+ * A call sends a re-INVITE (a pause), then hangs up. Right after the answer to the BYE, before the caller's deferred
+ * release of the call runs, a stale 200 OK for the call's first INVITE arrives, as when the far end retransmits it.
+ * The caller's first INVITE client transaction still accepts 2xx retransmissions (RFC 6026 Accepted state), and hands
+ * the 200 OK to the call's dialog, which is terminated but not freed yet.
+ * The caller must not crash, must release the call once, and must ACK the 2xx (RFC 3261 13.2.2.4).
+ * The stale 200 OK is a copy of the real one's headers, sent from a raw UDP socket that takes over the callee's port
+ * once the callee is gone, so that the test sees what the caller sends to the far end. It answers a BYE with a 481.
+ */
+static void stale_200ok_for_first_invite_after_reinvite_and_hangup(void) {
+	LinphoneCoreManager *marie = direct_udp_core_manager_new();
+	LinphoneCoreManager *pauline = direct_udp_core_manager_new();
+	LinphoneAddress *pauline_addr = direct_udp_core_manager_address(pauline);
+	LinphoneCall *marie_call;
+	const LinphoneCallParams *remote_params;
+	LinphoneSipTransports tr;
+	struct addrinfo *socket_ai = NULL;
+	struct addrinfo *marie_ai = NULL;
+	bctbx_socket_t sock = (bctbx_socket_t)-1;
+	char *via = NULL, *from = NULL, *to = NULL, *call_id = NULL, *cseq = NULL, *contact = NULL;
+	char *stale_200ok = NULL;
+	char *expected_ack_cseq = NULL;
+	int acks = 0, byes = 0;
+	int pauline_port;
+	uint64_t begin;
+
+	/* The call, and the headers of the 200 OK for its first INVITE. */
+	marie_call = linphone_core_invite_address(marie->lc, pauline_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_call)) goto end;
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 1)))
+		goto end;
+	linphone_call_accept(linphone_core_get_current_call(pauline->lc));
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 1)))
+		goto end;
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 1));
+
+	remote_params = linphone_call_get_remote_params(marie_call);
+	via = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "Via"));
+	from = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "From"));
+	to = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "To"));
+	call_id = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "Call-ID"));
+	cseq = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "CSeq"));
+	contact = bctbx_strdup(linphone_call_params_get_custom_header(remote_params, "Contact"));
+	if (!BC_ASSERT_PTR_NOT_NULL(via) || !BC_ASSERT_PTR_NOT_NULL(from) || !BC_ASSERT_PTR_NOT_NULL(to) ||
+	    !BC_ASSERT_PTR_NOT_NULL(call_id) || !BC_ASSERT_PTR_NOT_NULL(cseq) || !BC_ASSERT_PTR_NOT_NULL(contact))
+		goto end;
+	if (!BC_ASSERT_PTR_NOT_NULL(strstr(cseq, " INVITE"))) goto end;
+	stale_200ok = bctbx_strdup_printf("SIP/2.0 200 OK\r\nVia: %s\r\nFrom: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %s\r\n"
+	                                  "Contact: %s\r\nContent-Length: 0\r\n\r\n",
+	                                  via, from, to, call_id, cseq, contact);
+	expected_ack_cseq = bctbx_strdup_printf("\r\nCSeq: %d ACK\r\n", atoi(cseq));
+
+	/* A re-INVITE. */
+	linphone_call_pause(marie_call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallPaused, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallPausedByRemote, 1));
+
+	/* The hangup. Only the callee runs: it answers the BYE, and the caller does not read the answer yet. */
+	linphone_call_terminate(marie_call);
+	linphone_core_iterate(marie->lc);
+	BC_ASSERT_TRUE(wait_for(pauline->lc, NULL, &pauline->stat.number_of_LinphoneCallEnd, 1));
+	BC_ASSERT_TRUE(wait_for(pauline->lc, NULL, &pauline->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 0, int, "%d");
+
+	/* The callee goes away, and the raw socket takes over its port, where the caller sends requests to the far end. */
+	linphone_core_get_sip_transports_used(pauline->lc, &tr);
+	pauline_port = tr.udp_port;
+	linphone_core_manager_destroy(pauline);
+	pauline = NULL;
+	socket_ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", pauline_port);
+	if (!BC_ASSERT_PTR_NOT_NULL(socket_ai)) goto end;
+	sock = (bctbx_socket_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (!BC_ASSERT_TRUE(sock != (bctbx_socket_t)-1)) goto end;
+	if (!BC_ASSERT_TRUE(bind(sock, socket_ai->ai_addr, (socklen_t)socket_ai->ai_addrlen) == 0)) goto end;
+	bctbx_socket_set_non_blocking(sock);
+
+	/* The stale 200 OK for the first INVITE: the caller reads it right after the answer to the BYE. */
+	linphone_core_get_sip_transports_used(marie->lc, &tr);
+	marie_ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", tr.udp_port);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_ai)) goto end;
+	BC_ASSERT_EQUAL((int)bctbx_sendto(sock, stale_200ok, strlen(stale_200ok), 0, marie_ai->ai_addr,
+	                                  (socklen_t)marie_ai->ai_addrlen),
+	                (int)strlen(stale_200ok), int, "%d");
+
+	/* Let the caller run and let its deferred tasks complete. */
+	begin = bctbx_get_cur_time_ms();
+	while (bctbx_get_cur_time_ms() - begin < 3000) {
+		char buf[8192];
+		struct sockaddr_storage from_ss;
+		socklen_t from_sslen = sizeof(from_ss);
+		ssize_t len;
+		linphone_core_iterate(marie->lc);
+		while ((len = bctbx_recvfrom(sock, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from_ss, &from_sslen)) > 0) {
+			buf[len] = '\0';
+			if (strncmp(buf, "ACK ", 4) == 0) {
+				if (BC_ASSERT_PTR_NOT_NULL(strstr(buf, expected_ack_cseq))) acks++;
+			} else if (strncmp(buf, "BYE ", 4) == 0) {
+				byes++;
+				sip_socket_answer_request(sock, buf, "481 Call/Transaction Does Not Exist", (struct sockaddr *)&from_ss,
+				                          from_sslen);
+			}
+			from_sslen = sizeof(from_ss);
+		}
+		ms_usleep(20000);
+	}
+
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallEnd, 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 1, int, "%d");
+	BC_ASSERT_EQUAL(acks, 1, int, "%d");
+	BC_ASSERT_EQUAL(byes, 0, int, "%d");
+
+end:
+	if (sock != (bctbx_socket_t)-1) close_socket(sock);
+	if (socket_ai) bctbx_freeaddrinfo(socket_ai);
+	if (marie_ai) bctbx_freeaddrinfo(marie_ai);
+	bctbx_free(via);
+	bctbx_free(from);
+	bctbx_free(to);
+	bctbx_free(call_id);
+	bctbx_free(cseq);
+	bctbx_free(contact);
+	bctbx_free(stale_200ok);
+	bctbx_free(expected_ack_cseq);
+	linphone_address_unref(pauline_addr);
+	linphone_core_manager_destroy(marie);
+	if (pauline) linphone_core_manager_destroy(pauline);
+}
+
+/* Sends a response to the given INVITE, with a To-tag and a Contact, from a raw UDP socket. */
+static void sip_socket_send_invite_response(bctbx_socket_t sock,
+                                            const char *invite,
+                                            const char *status_line,
+                                            const char *to_tag,
+                                            int contact_port,
+                                            const struct sockaddr *to,
+                                            socklen_t tolen) {
+	char *via = sip_message_copy_header_line(invite, "Via");
+	char *from = sip_message_copy_header_line(invite, "From");
+	char *to_hdr = sip_message_copy_header_line(invite, "To");
+	char *call_id = sip_message_copy_header_line(invite, "Call-ID");
+	char *cseq = sip_message_copy_header_line(invite, "CSeq");
+	char *response;
+	size_t to_len = strlen(to_hdr);
+	if (to_len >= 2) to_hdr[to_len - 2] = '\0'; /* Drop the CRLF, to append the tag. */
+	response = bctbx_strdup_printf("SIP/2.0 %s\r\n%s%s%s;tag=%s\r\n%s%sContact: <sip:callee@127.0.0.1:%d>\r\n"
+	                               "Content-Length: 0\r\n\r\n",
+	                               status_line, via, from, to_hdr, to_tag, call_id, cseq, contact_port);
+	bctbx_sendto(sock, response, strlen(response), 0, to, tolen);
+	bctbx_free(response);
+	bctbx_free(via);
+	bctbx_free(from);
+	bctbx_free(to_hdr);
+	bctbx_free(call_id);
+	bctbx_free(cseq);
+}
+
+/*
+ * A call reaches an early dialog (180 with a To-tag), then gets a final error (486) that deletes the early dialog,
+ * and right behind it a late 200 OK for the same INVITE and To-tag, as when the far end answers and rejects at once.
+ * The caller's INVITE client transaction, in Completed state, still hands the 200 OK up (the CANCEL / 200 OK race),
+ * and belle-sip revives the deleted dialog for it. The caller does not ACK it, so belle-sip sends a BYE, and the answer
+ * to that BYE deletes the dialog a second time. The caller must not crash and must release the call once.
+ * The far end is a raw UDP socket: it answers the INVITE and answers any BYE with a 200 OK.
+ */
+static void late_200ok_for_invite_after_early_dialog_deleted_by_final_error(void) {
+	LinphoneCoreManager *marie = direct_udp_core_manager_new();
+	LinphoneAddress *callee_addr = NULL;
+	LinphoneCall *marie_call;
+	struct addrinfo *socket_ai = NULL;
+	struct sockaddr_storage socket_ss;
+	socklen_t socket_sslen = sizeof(socket_ss);
+	struct sockaddr_storage marie_ss;
+	socklen_t marie_sslen = sizeof(marie_ss);
+	bctbx_socket_t sock = (bctbx_socket_t)-1;
+	char *invite = NULL;
+	char *callee_uri = NULL;
+	char *invite_via = NULL;
+	char *branch;
+	int socket_port;
+	int acks_non_2xx = 0, acks_2xx = 0, byes = 0;
+	uint64_t begin;
+
+	/* The far end: a raw UDP socket on a random port. */
+	socket_ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", 0);
+	if (!BC_ASSERT_PTR_NOT_NULL(socket_ai)) goto end;
+	sock = (bctbx_socket_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (!BC_ASSERT_TRUE(sock != (bctbx_socket_t)-1)) goto end;
+	if (!BC_ASSERT_TRUE(bind(sock, socket_ai->ai_addr, (socklen_t)socket_ai->ai_addrlen) == 0)) goto end;
+	if (!BC_ASSERT_TRUE(getsockname(sock, (struct sockaddr *)&socket_ss, &socket_sslen) == 0)) goto end;
+	socket_port = ntohs(((struct sockaddr_in *)&socket_ss)->sin_port);
+	bctbx_socket_set_non_blocking(sock);
+
+	/* The call, and its INVITE as the far end reads it. */
+	callee_uri = bctbx_strdup_printf("sip:callee@127.0.0.1:%d;transport=udp", socket_port);
+	callee_addr = linphone_address_new(callee_uri);
+	marie_call = linphone_core_invite_address(marie->lc, callee_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_call)) goto end;
+	begin = bctbx_get_cur_time_ms();
+	while (!invite && bctbx_get_cur_time_ms() - begin < 5000) {
+		char buf[8192];
+		ssize_t len;
+		linphone_core_iterate(marie->lc);
+		marie_sslen = sizeof(marie_ss);
+		len = bctbx_recvfrom(sock, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&marie_ss, &marie_sslen);
+		if (len > 0) {
+			buf[len] = '\0';
+			if (strncmp(buf, "INVITE ", 7) == 0) invite = bctbx_strdup(buf);
+		}
+		ms_usleep(20000);
+	}
+	if (!BC_ASSERT_PTR_NOT_NULL(invite)) goto end;
+	invite_via = sip_message_copy_header_line(invite, "Via");
+	branch = strstr(invite_via, "branch=");
+	if (!BC_ASSERT_PTR_NOT_NULL(branch)) goto end;
+	branch[strcspn(branch, ";,\r")] = '\0'; /* Keep the branch parameter only. */
+
+	/* The early dialog. */
+	sip_socket_send_invite_response(sock, invite, "180 Ringing", "early-tag", socket_port, (struct sockaddr *)&marie_ss,
+	                                marie_sslen);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, NULL, &marie->stat.number_of_LinphoneCallOutgoingRinging, 1))) goto end;
+
+	/* The final error, which deletes the early dialog, and right behind it the late 200 OK, same To-tag. */
+	sip_socket_send_invite_response(sock, invite, "486 Busy Here", "early-tag", socket_port,
+	                                (struct sockaddr *)&marie_ss, marie_sslen);
+	sip_socket_send_invite_response(sock, invite, "200 OK", "early-tag", socket_port, (struct sockaddr *)&marie_ss,
+	                                marie_sslen);
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 0, int, "%d");
+
+	/* Let the caller run and let its deferred tasks complete. The far end answers any BYE at once. */
+	begin = bctbx_get_cur_time_ms();
+	while (bctbx_get_cur_time_ms() - begin < 3000) {
+		char buf[8192];
+		struct sockaddr_storage from_ss;
+		socklen_t from_sslen = sizeof(from_ss);
+		ssize_t len;
+		linphone_core_iterate(marie->lc);
+		while ((len = bctbx_recvfrom(sock, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from_ss, &from_sslen)) > 0) {
+			buf[len] = '\0';
+			if (strncmp(buf, "ACK ", 4) == 0) {
+				/* The ACK for a non-2xx final response reuses the INVITE's branch, the ACK for a 2xx doesn't. */
+				if (strstr(buf, branch)) acks_non_2xx++;
+				else acks_2xx++;
+			} else if (strncmp(buf, "BYE ", 4) == 0) {
+				byes++;
+				sip_socket_answer_request(sock, buf, "200 OK", (struct sockaddr *)&from_ss, from_sslen);
+			}
+			from_sslen = sizeof(from_ss);
+		}
+		ms_usleep(20000);
+	}
+
+	ms_message("Far end received %d ACK for the 486, %d ACK for the 200 OK, %d BYE", acks_non_2xx, acks_2xx, byes);
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallError, 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 1, int, "%d");
+
+end:
+	if (sock != (bctbx_socket_t)-1) close_socket(sock);
+	if (socket_ai) bctbx_freeaddrinfo(socket_ai);
+	bctbx_free(invite);
+	bctbx_free(invite_via);
+	bctbx_free(callee_uri);
+	if (callee_addr) linphone_address_unref(callee_addr);
+	linphone_core_manager_destroy(marie);
 }
 
 static void call_logs_migrate(void) {
@@ -9280,6 +9579,10 @@ static test_t call2_tests[] = {
     TEST_NO_TAG("Call with complex late offering", call_with_complex_late_offering),
     TEST_NO_TAG("Call log working if no db set", call_logs_if_no_db_set),
     TEST_NO_TAG("Call log lookup skips a log with no Call-ID", call_logs_find_skips_log_without_call_id),
+    TEST_NO_TAG("Stale 200 OK for first INVITE after re-INVITE and hangup",
+                stale_200ok_for_first_invite_after_reinvite_and_hangup),
+    TEST_NO_TAG("Late 200 OK for INVITE after early dialog deleted by final error",
+                late_200ok_for_invite_after_early_dialog_deleted_by_final_error),
     TEST_NO_TAG("Call log storage migration from rc to db", call_logs_migrate),
     TEST_NO_TAG("Call log storage in sqlite database", call_logs_sqlite_storage),
     TEST_NO_TAG("Call with custom RTP Modifier", call_with_custom_rtp_modifier),

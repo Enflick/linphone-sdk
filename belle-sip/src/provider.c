@@ -816,7 +816,14 @@ static void notify_dialog_terminated(belle_sip_dialog_terminated_event_t *ev) {
 }
 
 void belle_sip_provider_remove_dialog(belle_sip_provider_t *prov, belle_sip_dialog_t *dialog) {
-	belle_sip_dialog_terminated_event_t *ev = belle_sip_malloc(sizeof(belle_sip_dialog_terminated_event_t));
+	belle_sip_dialog_terminated_event_t *ev;
+	if (belle_sip_list_find(prov->dialogs, dialog) == NULL) {
+		/* Already removed, e.g. a dialog deleted twice: its one terminated event and the provider's one reference
+		 * were already handled. */
+		belle_sip_message("Dialog [%p] already removed from provider [%p], ignoring", dialog, prov);
+		return;
+	}
+	ev = belle_sip_malloc(sizeof(belle_sip_dialog_terminated_event_t));
 	ev->source = prov;
 	ev->dialog = dialog;
 	ev->is_expired = dialog->is_expired;
