@@ -3766,6 +3766,17 @@ static int ice_compare_pairs(const IceCandidatePair *p1, const IceCandidatePair 
 	         (ice_compare_candidates(p1->remote, p2->remote) == 0));
 }
 
+static void ice_remove_transaction_with_pair(IceCheckList *cl, IceCandidatePair *pair);
+static bctbx_list_t *remove_from_list(bctbx_list_t *l, void *data);
+
+/* Frees a pruned pair and drops what still points to it, so that a late response can't reach the freed pair. */
+static void ice_free_pruned_candidate_pair(IceCandidatePair *pair, IceCheckList *cl) {
+	ice_remove_transaction_with_pair(cl, pair);
+	cl->triggered_checks_queue = remove_from_list(cl->triggered_checks_queue, pair);
+	cl->losing_pairs = remove_from_list(cl->losing_pairs, pair);
+	ice_free_candidate_pair(pair, cl);
+}
+
 static int ice_prune_duplicate_pair(IceCandidatePair *pair, bctbx_list_t **pairs, IceCheckList *cl) {
 	bctbx_list_t *other_pair = bctbx_list_find_custom(*pairs, (bctbx_compare_func)ice_compare_pairs, pair);
 	if (other_pair != NULL) {
@@ -3773,7 +3784,7 @@ static int ice_prune_duplicate_pair(IceCandidatePair *pair, bctbx_list_t **pairs
 		if (other_candidate_pair->priority > pair->priority) {
 			/* Found duplicate with higher priority so prune current pair. */
 			*pairs = bctbx_list_remove(*pairs, pair);
-			ice_free_candidate_pair(pair, cl);
+			ice_free_pruned_candidate_pair(pair, cl);
 			return 1;
 		}
 	}
@@ -3818,7 +3829,7 @@ static void ice_prune_candidate_pairs(IceCheckList *cl) {
 		for (i = 0; i < nb_pairs_to_remove; i++) {
 			cl->pairs = bctbx_list_remove(cl->pairs, list->data);
 			prev = list->prev;
-			ice_free_candidate_pair(list->data, cl); // this function remove list in cl too
+			ice_free_pruned_candidate_pair(list->data, cl); // this function remove list in cl too
 			list = prev;
 		}
 	}
