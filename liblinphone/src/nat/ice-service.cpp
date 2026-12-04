@@ -169,7 +169,10 @@ void IceService::fillLocalMediaDescription(OfferAnswerContext &ctx) {
 		mGatheringFinished = false;
 	}
 	bool selectedPairFilled = updateLocalMediaDescriptionFromIce(ctx.localMediaDescription);
-	mLocalOfferCarriesSelectedPair = ctx.localIsOfferer && selectedPairFilled;
+	// The note follows the description handed to the op, offer or answer: a local offer is filled again before it is
+	// sent, except a 491 retry, which resends the op's description as it is then, i.e. the answer to a far-end
+	// re-INVITE accepted between the 491 and the retry.
+	mLocalOfferCarriesSelectedPair = selectedPairFilled;
 }
 
 bool IceService::consumeLocalOfferNote(bool accepted) {

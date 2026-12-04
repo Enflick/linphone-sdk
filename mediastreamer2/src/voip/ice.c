@@ -3769,11 +3769,38 @@ static int ice_compare_pairs(const IceCandidatePair *p1, const IceCandidatePair 
 static void ice_remove_transaction_with_pair(IceCheckList *cl, IceCandidatePair *pair);
 static bctbx_list_t *remove_from_list(bctbx_list_t *l, void *data);
 
-/* Frees a pruned pair and drops what still points to it, so that a late response can't reach the freed pair. */
-static void ice_free_pruned_candidate_pair(IceCandidatePair *pair, IceCheckList *cl) {
+static int ice_find_valid_pair_generated_from(const IceValidCandidatePair *valid_pair, const IceCandidatePair *pair) {
+	return (valid_pair->generated_from != pair) || (valid_pair->valid == pair);
+}
+
+/*
+ * Frees a pruned pair and drops what still points to it, so that a late response can't reach the freed pair.
+ * duplicate is the pair kept in its place (same local and remote candidates), or NULL if it is pruned by the checks
+ * limit.
+ */
+static void ice_free_pruned_candidate_pair(IceCandidatePair *pair, IceCheckList *cl, IceCandidatePair *duplicate) {
+	bctbx_list_t *elem;
 	ice_remove_transaction_with_pair(cl, pair);
 	cl->triggered_checks_queue = remove_from_list(cl->triggered_checks_queue, pair);
 	cl->losing_pairs = remove_from_list(cl->losing_pairs, pair);
+	/* ice_free_candidate_pair() drops the valid-list entries whose valid pair is this one, not those only generated from
+	 * it (a peer-reflexive valid pair), whose generated_from would dangle. Such an entry is still a valid pair that the
+	 * controlled side needs to see nominated, so it is kept: it moves to the duplicate, the same check. The checks
+	 * limit keeps such pairs, so without a duplicate there is nothing to move; dropping is only a fallback. The valid
+	 * pair itself is owned by cl->pairs and stays there. */
+	while ((elem = bctbx_list_find_custom(cl->valid_list, (bctbx_compare_func)ice_find_valid_pair_generated_from,
+	                                      pair)) != NULL) {
+		IceValidCandidatePair *valid_pair = (IceValidCandidatePair *)elem->data;
+		if (duplicate != NULL) {
+			ms_message("ice: valid pair %p generated from pruned pair %p is now generated from its duplicate %p",
+			           valid_pair->valid, pair, duplicate);
+			valid_pair->generated_from = duplicate;
+		} else {
+			ms_message("ice: dropping valid pair %p generated from pruned pair %p", valid_pair->valid, pair);
+			ice_free_valid_pair(valid_pair);
+			cl->valid_list = bctbx_list_erase_link(cl->valid_list, elem);
+		}
+	}
 	ice_free_candidate_pair(pair, cl);
 }
 
@@ -3784,7 +3811,7 @@ static int ice_prune_duplicate_pair(IceCandidatePair *pair, bctbx_list_t **pairs
 		if (other_candidate_pair->priority > pair->priority) {
 			/* Found duplicate with higher priority so prune current pair. */
 			*pairs = bctbx_list_remove(*pairs, pair);
-			ice_free_pruned_candidate_pair(pair, cl);
+			ice_free_pruned_candidate_pair(pair, cl, other_candidate_pair);
 			return 1;
 		}
 	}
@@ -3827,9 +3854,17 @@ static void ice_prune_candidate_pairs(IceCheckList *cl) {
 		for (i = 0; i < (nb_pairs - 1); i++)
 			list = bctbx_list_next(list);
 		for (i = 0; i < nb_pairs_to_remove; i++) {
-			cl->pairs = bctbx_list_remove(cl->pairs, list->data);
 			prev = list->prev;
-			ice_free_pruned_candidate_pair(list->data, cl); // this function remove list in cl too
+			/* Keep a pair that generated a peer-reflexive valid pair, in its place among the pairs to remove: that valid
+			 * pair is still needed (a nomination may come on it) and its generated_from must stay valid. */
+			if (bctbx_list_find_custom(cl->valid_list, (bctbx_compare_func)ice_find_valid_pair_generated_from,
+			                           list->data) == NULL) {
+				cl->pairs = bctbx_list_remove(cl->pairs, list->data);
+				ice_free_pruned_candidate_pair(list->data, cl, NULL); // this function remove list in cl too
+			} else {
+				ms_message("ice: keeping pair %p over the checks limit, it generated a peer-reflexive valid pair",
+				           list->data);
+			}
 			list = prev;
 		}
 	}

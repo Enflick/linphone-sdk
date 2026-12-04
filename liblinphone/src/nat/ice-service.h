@@ -116,8 +116,9 @@ public:
 
 	/*
 	 * To be called on the final response to a local offer. fillLocalMediaDescription() notes whether the last filled
-	 * description is a local offer carrying the selected candidate pair; this consumes the note and, if the offer was
-	 * accepted (2xx) and carried the pair, clears the pending ICE update flag. Returns true if the flag was cleared.
+	 * description, which the op sends (again on a 491 retry), carries the selected candidate pair; this consumes the
+	 * note and, if the offer was accepted (2xx) and carried the pair, clears the pending ICE update flag. Returns true
+	 * if the flag was cleared.
 	 */
 	bool consumeLocalOfferNote(bool accepted);
 

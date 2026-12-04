@@ -3581,6 +3581,15 @@ LinphoneStatus MediaSessionPrivate::sendPendingIceUpdate() {
 		resetIceUpdatePendingAction();
 		return 0;
 	}
+	// Only the controlling side sends the reINVITE for ICE, as in onIceCompleted(): a far-end restart whose new run
+	// completed with this side controlled leaves nothing for this side to send.
+	if (!iceService.isControlling() || !isUpdateSentWhenIceCompleted()) {
+		lInfo() << "Skipping the pending reINVITE for ICE because this side doesn't send it (ICE "
+		        << (iceService.isControlling() ? "controlling" : "controlled") << ", update on ICE completion "
+		        << (isUpdateSentWhenIceCompleted() ? "on" : "off") << ")";
+		resetIceUpdatePendingAction();
+		return 0;
+	}
 	if (!iceService.isIceUpdatePending()) {
 		if (iceUpdateOfferAccepted) {
 			lInfo() << "The pending reINVITE for ICE was sent and accepted";
@@ -3612,8 +3621,9 @@ LinphoneStatus MediaSessionPrivate::sendPendingIceUpdate() {
 
 /*
  * Final response to a local offer: a 2xx clears the pending ICE update flag if that offer carried the selected
- * candidates. A failure leaves the flag set. After a 491 with a scheduled retry, the same offer is sent again, so its
- * note is kept for the final response to the retry.
+ * candidates. A failure leaves the flag set. After a 491 with a scheduled retry, the retry resends the op's local
+ * description, so the note is kept for the final response to the retry; if a far-end re-INVITE is answered in between,
+ * the retry sends that answer's description and the note is the answer's (see IceService::fillLocalMediaDescription()).
  */
 void MediaSessionPrivate::onLocalOfferFinalResponse(bool accepted, bool retryScheduled) {
 	if (!accepted && retryScheduled) return;
@@ -3672,6 +3682,17 @@ void MediaSessionPrivate::onIceCompleted(BCTBX_UNUSED(IceService &service)) {
 			case CallSession::State::StreamsRunning:
 			case CallSession::State::Paused:
 			case CallSession::State::PausedByRemote: {
+				if (iceUpdatePendingActionQueued) {
+					// The pending action owns the reINVITE for ICE until the far end accepts it: sending one here as
+					// well could make two. Mark the update pending for this completion and run the action now rather
+					// than at the next state change, as a state change would.
+					lInfo() << "ICE completed in state " << Utils::toString(state)
+					        << ", leaving the reINVITE for ICE to the pending action";
+					addIceUpdatePendingAction();
+					shared_ptr<CallSession> sessionRef = q->getSharedFromThis();
+					q->getCore()->doLater([sessionRef, this]() { executePendingActions(); });
+					break;
+				}
 				lInfo() << "Sending reINVITE for Media session (local address " << *q->getLocalAddress()
 				        << " remote address " << *q->getRemoteAddress()
 				        << ") because ICE negotiation has completed successfully.";
@@ -4124,7 +4145,13 @@ LinphoneStatus MediaSessionPrivate::startUpdate(const CallSession::UpdateMethod 
 		op->setLocalMediaDescription(nullptr);
 	}
 	LinphoneStatus result = CallSessionPrivate::startUpdate(method, subject);
-	op->setRetryFunction([this, subject, method]() { this->startUpdate(method, subject); });
+	// A 491 retry resends the op's description as it then is, without filling it again. Restore the role this request
+	// had: answering a far-end re-INVITE between the 491 and the retry sets localIsOfferer to false.
+	const bool requestLocalIsOfferer = localIsOfferer;
+	op->setRetryFunction([this, subject, method, requestLocalIsOfferer]() {
+		localIsOfferer = requestLocalIsOfferer;
+		this->startUpdate(method, subject);
+	});
 
 	if (doNotAddSdpToInvite) {
 		// We are NOT offering, set local media description after sending the call so that we are ready to
