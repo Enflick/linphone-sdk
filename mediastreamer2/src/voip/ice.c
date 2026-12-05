@@ -3774,20 +3774,24 @@ static int ice_find_valid_pair_generated_from(const IceValidCandidatePair *valid
 }
 
 /*
- * Frees a pruned pair and drops what still points to it, so that a late response can't reach the freed pair.
- * duplicate is the pair kept in its place (same local and remote candidates), or NULL if it is pruned by the checks
- * limit.
+ * Frees a pair removed from the check list (a pruned pair, or an RTCP pair when rtcp-mux drops RTCP) and drops what
+ * still points to it, so that a late response can't reach the freed pair. duplicate is the pair kept in its place (same
+ * local and remote candidates) when it is a pruned duplicate, NULL otherwise.
  */
 static void ice_free_pruned_candidate_pair(IceCandidatePair *pair, IceCheckList *cl, IceCandidatePair *duplicate) {
 	bctbx_list_t *elem;
 	ice_remove_transaction_with_pair(cl, pair);
 	cl->triggered_checks_queue = remove_from_list(cl->triggered_checks_queue, pair);
 	cl->losing_pairs = remove_from_list(cl->losing_pairs, pair);
-	/* ice_free_candidate_pair() drops the valid-list entries whose valid pair is this one, not those only generated from
-	 * it (a peer-reflexive valid pair), whose generated_from would dangle. Such an entry is still a valid pair that the
-	 * controlled side needs to see nominated, so it is kept: it moves to the duplicate, the same check. The checks
-	 * limit keeps such pairs, so without a duplicate there is nothing to move; dropping is only a fallback. The valid
-	 * pair itself is owned by cl->pairs and stays there. */
+	/* ice_free_candidate_pair() drops the valid-list entries whose valid pair has this pair's addresses (see
+	 * ice_find_pair_in_valid_list()), not those only generated from it (a peer-reflexive valid pair), whose
+	 * generated_from would dangle. For a pruned duplicate, such an entry moves to the duplicate, the same check. The
+	 * checks limit keeps a pair that generated one, so it never gets here with one. An RTCP pair's entries are
+	 * dropped: RTCP is going away. Only the entry is freed here: the peer-reflexive valid pair itself is owned by
+	 * cl->pairs (ice_construct_valid_pair() puts it there) and is freed from there.
+	 * ice_free_candidate_pair() matches on addresses, so it also drops the valid-list entries of the kept duplicate,
+	 * which has the same addresses, including an entry just moved to it if its valid pair has them too. That predates
+	 * this function: the old code freed pruned pairs with ice_free_candidate_pair() alone. */
 	while ((elem = bctbx_list_find_custom(cl->valid_list, (bctbx_compare_func)ice_find_valid_pair_generated_from,
 	                                      pair)) != NULL) {
 		IceValidCandidatePair *valid_pair = (IceValidCandidatePair *)elem->data;
@@ -3796,7 +3800,7 @@ static void ice_free_pruned_candidate_pair(IceCandidatePair *pair, IceCheckList 
 			           valid_pair->valid, pair, duplicate);
 			valid_pair->generated_from = duplicate;
 		} else {
-			ms_message("ice: dropping valid pair %p generated from pruned pair %p", valid_pair->valid, pair);
+			ms_message("ice: dropping valid pair %p generated from removed pair %p", valid_pair->valid, pair);
 			ice_free_valid_pair(valid_pair);
 			cl->valid_list = bctbx_list_erase_link(cl->valid_list, elem);
 		}
@@ -3855,15 +3859,18 @@ static void ice_prune_candidate_pairs(IceCheckList *cl) {
 			list = bctbx_list_next(list);
 		for (i = 0; i < nb_pairs_to_remove; i++) {
 			prev = list->prev;
-			/* Keep a pair that generated a peer-reflexive valid pair, in its place among the pairs to remove: that valid
-			 * pair is still needed (a nomination may come on it) and its generated_from must stay valid. */
+			/* Keep a pair that generated a peer-reflexive valid pair: that valid pair is still needed (a nomination may
+			 * come on it) and its generated_from must stay valid. The kept pair still counts as one of the pairs to
+			 * remove, so no other pair is removed in its place and the check list can exceed max_connectivity_checks.
+			 */
 			if (bctbx_list_find_custom(cl->valid_list, (bctbx_compare_func)ice_find_valid_pair_generated_from,
 			                           list->data) == NULL) {
 				cl->pairs = bctbx_list_remove(cl->pairs, list->data);
 				ice_free_pruned_candidate_pair(list->data, cl, NULL); // this function remove list in cl too
 			} else {
-				ms_message("ice: keeping pair %p over the checks limit, it generated a peer-reflexive valid pair",
-				           list->data);
+				ms_message("ice: keeping pair %p although it exceeds max_connectivity_checks (%d): it generated a "
+				           "peer-reflexive valid pair",
+				           list->data, cl->session->max_connectivity_checks);
 			}
 			list = prev;
 		}
@@ -4761,25 +4768,25 @@ static void ice_remove_transaction_with_pair(IceCheckList *cl, IceCandidatePair 
 static void ice_clean_rtcp_candidate_pairs(IceCheckList *cl) {
 	bctbx_list_t *elem;
 	bctbx_list_t *next_elem;
+	int nb_removed = 0;
 
 	for (elem = cl->pairs; elem != NULL;) {
 		IceCandidatePair *pair = (IceCandidatePair *)elem->data;
 		next_elem = elem->next;
 		if (pair->local->componentID == ICE_RTCP_COMPONENT_ID) {
-			/* remove possible transaction using this pair*/
-			ice_remove_transaction_with_pair(cl, pair);
-			/* remove pair from triggered check queue */
-			cl->triggered_checks_queue = remove_from_list(cl->triggered_checks_queue, pair);
-			/* remove from losing pair */
-			cl->losing_pairs = remove_from_list(cl->losing_pairs, pair);
 			/*
-			 * ice_free_candidate_pair() will also remove pair from check list and valid list.
+			 * ice_free_pruned_candidate_pair() removes the transactions, triggered checks and losing pairs using this
+			 * pair and the valid-list entries generated from it, then frees it (ice_free_candidate_pair() also removes
+			 * it from the check list and valid list). A peer-reflexive valid pair generated from it is an RTCP pair
+			 * too, in cl->pairs, so this loop frees it as well.
 			 */
-			ice_free_candidate_pair(pair, cl);
+			ice_free_pruned_candidate_pair(pair, cl, NULL);
 			cl->pairs = bctbx_list_erase_link(cl->pairs, elem);
+			nb_removed++;
 		}
 		elem = next_elem;
 	}
+	if (nb_removed > 0) ms_message("ice: removed %d RTCP pair(s) from check list %p", nb_removed, cl);
 }
 
 void ice_check_list_remove_rtcp_candidates(IceCheckList *cl) {

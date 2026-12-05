@@ -171,8 +171,11 @@ void IceService::fillLocalMediaDescription(OfferAnswerContext &ctx) {
 	bool selectedPairFilled = updateLocalMediaDescriptionFromIce(ctx.localMediaDescription);
 	// The note follows the description handed to the op, offer or answer: a local offer is filled again before it is
 	// sent, except a 491 retry, which resends the op's description as it is then, i.e. the answer to a far-end
-	// re-INVITE accepted between the 491 and the retry.
-	mLocalOfferCarriesSelectedPair = selectedPairFilled;
+	// re-INVITE accepted between the 491 and the retry. Only the pending reINVITE for ICE reads it, and there is none
+	// unless [sip] ice_completion_wait_limit_ms is set, so at 0 nothing is noted.
+	mLocalOfferCarriesSelectedPair =
+	    selectedPairFilled &&
+	    (linphone_config_get_int(linphone_core_get_config(getCCore()), "sip", "ice_completion_wait_limit_ms", 0) > 0);
 }
 
 bool IceService::consumeLocalOfferNote(bool accepted) {

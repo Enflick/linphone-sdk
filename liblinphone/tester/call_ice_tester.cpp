@@ -1588,6 +1588,101 @@ end:
 }
 
 /*
+ * Limit 0, 491 glare on an update after ICE completed: Pauline answers Marie's update with a 491, then re-INVITEs
+ * Marie, which Marie answers before its retry. At limit 0 the retry is upstream's (localIsOfferer not restored, no
+ * offer note): the retry goes out once and is accepted, and both ends are back in StreamsRunning.
+ */
+static void call_with_ice_wait_limit_0_491_glare_on_update(void) {
+	LinphoneCoreManager *marie = ice_wait_limit_core_manager_new(0, TRUE, FALSE);
+	LinphoneCoreManager *pauline = ice_wait_limit_core_manager_new(0, TRUE, FALSE);
+	LinphoneCall *marie_call = NULL;
+	LinphoneCall *pauline_call = NULL;
+	LinphoneCallParams *params;
+	int updated_by_remote, updating, marie_updated_by_remote, pauline_streams_running;
+
+	if (!ice_wait_limit_call(marie, pauline, FALSE, &marie_call, &pauline_call)) goto end;
+	if (!BC_ASSERT_TRUE(ice_wait_limit_wait_ice_completed(marie, pauline, marie_call, 10000))) goto end;
+	/* Upstream's reINVITE for ICE, sent when ICE completed in StreamsRunning. */
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 2));
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+
+	updated_by_remote = pauline->stat.number_of_LinphoneCallUpdatedByRemote;
+	updating = marie->stat.number_of_LinphoneCallUpdating;
+	ice_wait_limit_answer_requests_with(pauline, 491);
+	params = linphone_core_create_call_params(marie->lc, marie_call);
+	linphone_call_update(marie_call, params);
+	linphone_call_params_unref(params);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallUpdating, updating + 1));
+	ice_wait_limit_iterate_alone(pauline);
+	ice_wait_limit_answer_requests_with(pauline, 0);
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote, int, "%d");
+
+	/* Pauline's re-INVITE, answered by Marie before its retry. */
+	marie_updated_by_remote = marie->stat.number_of_LinphoneCallUpdatedByRemote;
+	pauline_streams_running = pauline->stat.number_of_LinphoneCallStreamsRunning;
+	params = linphone_core_create_call_params(pauline->lc, pauline_call);
+	linphone_call_update(pauline_call, params);
+	linphone_call_params_unref(params);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallUpdatedByRemote,
+	                        marie_updated_by_remote + 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning,
+	                        pauline_streams_running + 1));
+
+	/* The retry, accepted, once. */
+	BC_ASSERT_TRUE(wait_for_until(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote,
+	                              updated_by_remote + 1, 6000));
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 4000);
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote + 1, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallStreamsRunning, int, "%d");
+end:
+	ice_wait_limit_answer_requests_with(pauline, 0);
+	ice_wait_limit_end(marie, pauline, marie_call, pauline_call);
+}
+
+/*
+ * Limit unset: ICE completes on RTP and RTCP, then a re-INVITE turns rtcp-mux on at both ends, so each end removes its
+ * RTCP pairs after their checks succeeded (ice_check_list_remove_rtcp_candidates(), with valid-list entries for them).
+ * The call stays up and both ends are back in StreamsRunning.
+ */
+static void call_with_ice_wait_limit_unset_rtcp_mux_turned_on_after_ice_completed(void) {
+	LinphoneCoreManager *marie = ice_wait_limit_core_manager_new(-1, TRUE, FALSE);
+	LinphoneCoreManager *pauline = ice_wait_limit_core_manager_new(-1, TRUE, FALSE);
+	LinphoneCall *marie_call = NULL;
+	LinphoneCall *pauline_call = NULL;
+	LinphoneCallParams *params;
+	int updated_by_remote, marie_streams_running, pauline_streams_running;
+
+	if (!ice_wait_limit_call(marie, pauline, FALSE, &marie_call, &pauline_call)) goto end;
+	if (!BC_ASSERT_TRUE(ice_wait_limit_wait_ice_completed(marie, pauline, marie_call, 10000))) goto end;
+	/* The reINVITE for ICE, sent when ICE completed in StreamsRunning. */
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 2));
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+
+	linphone_config_set_int(linphone_core_get_config(marie->lc), "rtp", "rtcp_mux", 1);
+	linphone_config_set_int(linphone_core_get_config(pauline->lc), "rtp", "rtcp_mux", 1);
+	updated_by_remote = pauline->stat.number_of_LinphoneCallUpdatedByRemote;
+	marie_streams_running = marie->stat.number_of_LinphoneCallStreamsRunning;
+	pauline_streams_running = pauline->stat.number_of_LinphoneCallStreamsRunning;
+	params = linphone_core_create_call_params(marie->lc, marie_call);
+	linphone_call_update(marie_call, params);
+	linphone_call_params_unref(params);
+	BC_ASSERT_TRUE(
+	    wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote + 1));
+	BC_ASSERT_TRUE(
+	    wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, marie_streams_running + 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning,
+	                        pauline_streams_running + 1));
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 2000);
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallStreamsRunning, int, "%d");
+end:
+	ice_wait_limit_end(marie, pauline, marie_call, pauline_call);
+}
+
+/*
  * Limit unset: proxy-less port of call_paused_resumed_with_ice() (no encryption). ICE completes normally; Pauline holds
  * and resumes.
  */
@@ -1954,6 +2049,12 @@ static test_t call_with_ice_tests[] = {
                  "ICE"),
     TEST_ONE_TAG("Call with ICE wait limit, 491 glare on the ICE update",
                  call_with_ice_wait_limit_491_glare_on_ice_update,
+                 "ICE"),
+    TEST_ONE_TAG("Call with ICE wait limit 0, 491 glare on an update",
+                 call_with_ice_wait_limit_0_491_glare_on_update,
+                 "ICE"),
+    TEST_ONE_TAG("Call with ICE wait limit unset, rtcp-mux turned on after ICE completed",
+                 call_with_ice_wait_limit_unset_rtcp_mux_turned_on_after_ice_completed,
                  "ICE"),
     TEST_ONE_TAG("Call with ICE wait limit unset, pause and resume with caller ice",
                  call_with_ice_wait_limit_unset_paused_resumed_with_caller_ice,

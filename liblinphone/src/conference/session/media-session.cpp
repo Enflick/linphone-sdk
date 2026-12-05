@@ -4145,13 +4145,19 @@ LinphoneStatus MediaSessionPrivate::startUpdate(const CallSession::UpdateMethod 
 		op->setLocalMediaDescription(nullptr);
 	}
 	LinphoneStatus result = CallSessionPrivate::startUpdate(method, subject);
-	// A 491 retry resends the op's description as it then is, without filling it again. Restore the role this request
-	// had: answering a far-end re-INVITE between the 491 and the retry sets localIsOfferer to false.
-	const bool requestLocalIsOfferer = localIsOfferer;
-	op->setRetryFunction([this, subject, method, requestLocalIsOfferer]() {
-		localIsOfferer = requestLocalIsOfferer;
-		this->startUpdate(method, subject);
-	});
+	if (getIceCompletionWaitLimitMs() > 0) {
+		// A 491 retry resends the op's description as it then is, without filling it again. Restore the role this
+		// request had: answering a far-end re-INVITE between the 491 and the retry sets localIsOfferer to false, and
+		// the final response to the retry must reach the pending reINVITE for ICE as the response to a local offer.
+		// Without [sip] ice_completion_wait_limit_ms there is no such update and the retry is upstream's.
+		const bool requestLocalIsOfferer = localIsOfferer;
+		op->setRetryFunction([this, subject, method, requestLocalIsOfferer]() {
+			localIsOfferer = requestLocalIsOfferer;
+			this->startUpdate(method, subject);
+		});
+	} else {
+		op->setRetryFunction([this, subject, method]() { this->startUpdate(method, subject); });
+	}
 
 	if (doNotAddSdpToInvite) {
 		// We are NOT offering, set local media description after sending the call so that we are ready to
