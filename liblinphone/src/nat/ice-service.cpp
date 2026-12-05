@@ -155,6 +155,7 @@ void IceService::fillLocalMediaDescription(OfferAnswerContext &ctx) {
 			stream.ice_pwd.clear();
 			stream.ice_candidates.clear();
 		}
+		mLocalOfferCarriesSelectedPair = false;
 		return;
 	}
 
@@ -167,7 +168,24 @@ void IceService::fillLocalMediaDescription(OfferAnswerContext &ctx) {
 		chooseDefaultCandidates(ctx);
 		mGatheringFinished = false;
 	}
-	updateLocalMediaDescriptionFromIce(ctx.localMediaDescription);
+	bool selectedPairFilled = updateLocalMediaDescriptionFromIce(ctx.localMediaDescription);
+	// The note follows the description handed to the op, offer or answer: a local offer is filled again before it is
+	// sent, except a 491 retry, which resends the op's description as it is then, i.e. the answer to a far-end
+	// re-INVITE accepted between the 491 and the retry. Only the pending reINVITE for ICE reads it, and there is none
+	// unless [sip] ice_completion_wait_limit_ms is set, so at 0 nothing is noted.
+	mLocalOfferCarriesSelectedPair =
+	    selectedPairFilled &&
+	    (linphone_config_get_int(linphone_core_get_config(getCCore()), "sip", "ice_completion_wait_limit_ms", 0) > 0);
+}
+
+bool IceService::consumeLocalOfferNote(bool accepted) {
+	const bool carriedSelectedPair = mLocalOfferCarriesSelectedPair;
+	mLocalOfferCarriesSelectedPair = false;
+	if (!accepted || !carriedSelectedPair || !mIceUpdatePending) return false;
+	lInfo() << "IceService: the far end accepted a local offer carrying the selected candidate pair, no reINVITE for "
+	           "ICE is pending anymore";
+	mIceUpdatePending = false;
+	return true;
 }
 
 void IceService::createStreams(const OfferAnswerContext &params) {
@@ -621,11 +639,15 @@ void IceService::updateFromRemoteMediaDescription(const std::shared_ptr<SalMedia
 	}
 }
 
-void IceService::updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDescription> &desc) {
-	if (!mIceSession) return;
+/*
+ * Returns true if the selected remote candidates of a completed check list were put in the description.
+ */
+bool IceService::updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDescription> &desc) {
+	if (!mIceSession) return false;
 	IceCandidate *rtpCandidate = nullptr;
 	IceCandidate *rtcpCandidate = nullptr;
 	bool result = false;
+	bool selectedPairFilled = false;
 	IceSessionState sessionState = ice_session_state(mIceSession);
 	bool usePerStreamUfragPassword = linphone_config_get_bool(linphone_core_get_config(getCCore()), "sip",
 	                                                          "ice_password_ufrag_in_media_description", false);
@@ -737,6 +759,7 @@ void IceService::updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDesc
 				rtp_remote_candidate.addr = L_C_TO_STRING(rtpCandidate->taddr.ip);
 				rtp_remote_candidate.port = rtpCandidate->taddr.port;
 				stream.ice_remote_candidates.push_back(rtp_remote_candidate);
+				selectedPairFilled = true;
 				if (rtcpCandidate) {
 					SalIceRemoteCandidate rtcp_remote_candidate;
 					rtcp_remote_candidate.addr = L_C_TO_STRING(rtcpCandidate->taddr.ip);
@@ -754,6 +777,7 @@ void IceService::updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDesc
 			}
 		}
 	}
+	return selectedPairFilled;
 }
 
 void IceService::gatheringFinished() {

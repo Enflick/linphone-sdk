@@ -292,6 +292,8 @@ void MediaSessionPrivate::accepted() {
 			lInfo() << "Rejecting media session [" << this << "]";
 			md = nullptr;
 		}
+		// Final response to a local offer, unless we sent no offer and answer in the ACK.
+		onLocalOfferFinalResponse(md && localIsOfferer, false);
 
 		if (md) {
 			/* There is a valid SDP in the response, either offer or answer, and we're able to start/update the streams
@@ -511,6 +513,7 @@ void MediaSessionPrivate::dtmfReceived(char dtmf) {
 bool MediaSessionPrivate::failure() {
 	L_Q();
 	auto logContext = getLogContextualizer();
+	onLocalOfferFinalResponse(false, (op->getErrorInfo()->reason == SalReasonRequestPending) && op->hasRetryFunction());
 	if (CallSession::isEarlyState(state) && getStreamsGroup().isStarted()) {
 		stopStreams();
 	}
@@ -1093,6 +1096,11 @@ void MediaSessionPrivate::setState(CallSession::State newState, const string &me
 	// Take a ref on the session otherwise it might get destroyed during the call to setState
 	shared_ptr<CallSession> sessionRef = q->getSharedFromThis();
 	if ((newState != state) && (newState != CallSession::State::StreamsRunning)) q->cancelDtmfs();
+	if ((newState == CallSession::State::End) || (newState == CallSession::State::Error) ||
+	    (newState == CallSession::State::Released)) {
+		cancelIceCompletionWaitLimitTimer();
+		resetIceUpdatePendingAction();
+	}
 	CallSessionPrivate::setState(newState, message);
 	q->notifyCallSessionStateChangedForReporting();
 	std::shared_ptr<SalMediaDescription> rmd;
@@ -3426,14 +3434,22 @@ void MediaSessionPrivate::freeResources() {
 	getStreamsGroup().finish();
 }
 
-void MediaSessionPrivate::queueIceCompletionTask(const std::function<LinphoneStatus()> &lambda) {
-	iceDeferedCompletionTasks.push(lambda);
+void MediaSessionPrivate::queueIceCompletionTask(const std::function<LinphoneStatus()> &lambda, bool waitBounded) {
+	iceDeferedCompletionTasks.push({lambda, waitBounded});
+	if (!waitBounded || iceCompletionWaitLimitTimer) return;
+	const int limitMs = getIceCompletionWaitLimitMs();
+	if (limitMs <= 0) return;
+	L_Q();
+	lInfo() << "Waiting at most " << limitMs << " ms for ICE completion before running the deferred task(s)";
+	iceCompletionWaitLimitTimer = q->getCore()->getCCore()->sal->createTimer(
+	    MediaSessionPrivate::iceCompletionWaitLimitReached, q, static_cast<unsigned int>(limitMs),
+	    "ICE completion wait limit timer");
 }
 
 void MediaSessionPrivate::runIceCompletionTasks() {
 	L_Q();
 	while (!iceDeferedCompletionTasks.empty()) {
-		const auto task = iceDeferedCompletionTasks.front();
+		const auto task = iceDeferedCompletionTasks.front().task;
 		LinphoneStatus result = task();
 		iceDeferedCompletionTasks.pop();
 		if (result != 0) {
@@ -3441,6 +3457,186 @@ void MediaSessionPrivate::runIceCompletionTasks() {
 		}
 	}
 }
+
+/*
+ * Runs the tasks whose wait for ICE completion is bounded by [sip] ice_completion_wait_limit_ms. The other ones stay
+ * queued, in order, until ICE completes.
+ */
+void MediaSessionPrivate::runBoundedIceCompletionTasks() {
+	L_Q();
+	std::queue<IceCompletionTask> tasks;
+	std::queue<IceCompletionTask> unboundedTasks;
+	tasks.swap(iceDeferedCompletionTasks);
+	while (!tasks.empty()) {
+		const auto entry = tasks.front();
+		tasks.pop();
+		if (!entry.waitBounded) {
+			unboundedTasks.push(entry);
+			continue;
+		}
+		LinphoneStatus result = entry.task();
+		if (result != 0) {
+			q->addPendingAction(entry.task);
+		}
+	}
+	// Tasks queued while running the bounded ones come after the tasks that were already waiting.
+	while (!iceDeferedCompletionTasks.empty()) {
+		unboundedTasks.push(iceDeferedCompletionTasks.front());
+		iceDeferedCompletionTasks.pop();
+	}
+	iceDeferedCompletionTasks.swap(unboundedTasks);
+}
+
+int MediaSessionPrivate::getIceCompletionWaitLimitMs() const {
+	L_Q();
+	return linphone_config_get_int(linphone_core_get_config(q->getCore()->getCCore()), "sip",
+	                               "ice_completion_wait_limit_ms", 0);
+}
+
+int MediaSessionPrivate::iceCompletionWaitLimitReached(void *data, BCTBX_UNUSED(unsigned int revents)) {
+	MediaSession *session = static_cast<MediaSession *>(data);
+	session->getPrivate()->onIceCompletionWaitLimitReached();
+	return BELLE_SIP_STOP;
+}
+
+void MediaSessionPrivate::onIceCompletionWaitLimitReached() {
+	L_Q();
+	// Take a ref on the session otherwise it might get destroyed while running the tasks
+	shared_ptr<CallSession> sessionRef = q->getSharedFromThis();
+	// One-shot timer: release it now so that a task queued from here on starts a new one.
+	cancelIceCompletionWaitLimitTimer();
+	switch (state) {
+		case CallSession::State::End:
+		case CallSession::State::Error:
+		case CallSession::State::Released:
+			lInfo() << "ICE completion wait limit reached in state " << Utils::toString(state) << ", nothing to do";
+			return;
+		default:
+			break;
+	}
+	size_t nbTasks = 0;
+	std::queue<IceCompletionTask> tasks = iceDeferedCompletionTasks;
+	while (!tasks.empty()) {
+		if (tasks.front().waitBounded) nbTasks++;
+		tasks.pop();
+	}
+	if (nbTasks == 0) return;
+	lWarning() << "ICE completion wait limit reached with " << nbTasks
+	           << " deferred task(s), running them while ICE is still running";
+	runBoundedIceCompletionTasks();
+}
+
+void MediaSessionPrivate::cancelIceCompletionWaitLimitTimer() {
+	L_Q();
+	if (!iceCompletionWaitLimitTimer) return;
+	q->getCore()->getCCore()->sal->cancelTimer(iceCompletionWaitLimitTimer);
+	belle_sip_object_unref(iceCompletionWaitLimitTimer);
+	iceCompletionWaitLimitTimer = nullptr;
+}
+
+/*
+ * ICE completed while a pause or a resume is in progress: the reINVITE for ICE can't be sent now, so send it once the
+ * call is stable again, unless the far end accepted an offer carrying the selected candidates in between.
+ */
+void MediaSessionPrivate::addIceUpdatePendingAction() {
+	L_Q();
+	getStreamsGroup().getIceService().setIceUpdatePending(true);
+	if (iceUpdatePendingActionQueued) {
+		lInfo() << "ICE completed during state " << Utils::toString(state)
+		        << ", the reINVITE for ICE is already pending";
+		return;
+	}
+	lInfo() << "ICE completed during state " << Utils::toString(state)
+	        << ", the reINVITE for ICE will be sent once the call is stable";
+	iceUpdatePendingActionQueued = true;
+	q->addPendingAction([this]() { return sendPendingIceUpdate(); });
+}
+
+void MediaSessionPrivate::resetIceUpdatePendingAction() {
+	iceUpdatePendingActionQueued = false;
+	iceUpdateOfferPending = false;
+	iceUpdateOfferAccepted = false;
+	iceUpdateTries = 0;
+}
+
+/*
+ * The pending action stays queued (nonzero return) until the far end accepts its update, the update is no longer
+ * needed, or the tries reach the cap.
+ */
+LinphoneStatus MediaSessionPrivate::sendPendingIceUpdate() {
+	L_Q();
+	switch (state) {
+		case CallSession::State::StreamsRunning:
+		case CallSession::State::Paused:
+		case CallSession::State::PausedByRemote:
+			break;
+		default:
+			return -1;
+	}
+	// The update sent by this action waits for its final response.
+	if (iceUpdateOfferPending) return -1;
+	IceService &iceService = getStreamsGroup().getIceService();
+	if (!iceService.hasCompletedCheckList()) {
+		lInfo() << "Skipping the pending reINVITE for ICE because ICE no longer has a completed check list";
+		resetIceUpdatePendingAction();
+		return 0;
+	}
+	// Only the controlling side sends the reINVITE for ICE, as in onIceCompleted(): a far-end restart whose new run
+	// completed with this side controlled leaves nothing for this side to send.
+	if (!iceService.isControlling() || !isUpdateSentWhenIceCompleted()) {
+		lInfo() << "Skipping the pending reINVITE for ICE because this side doesn't send it (ICE "
+		        << (iceService.isControlling() ? "controlling" : "controlled") << ", update on ICE completion "
+		        << (isUpdateSentWhenIceCompleted() ? "on" : "off") << ")";
+		resetIceUpdatePendingAction();
+		return 0;
+	}
+	if (!iceService.isIceUpdatePending()) {
+		if (iceUpdateOfferAccepted) {
+			lInfo() << "The pending reINVITE for ICE was sent and accepted";
+		} else {
+			lInfo() << "Skipping the pending reINVITE for ICE because the far end already accepted an offer carrying "
+			           "the selected candidates";
+		}
+		resetIceUpdatePendingAction();
+		return 0;
+	}
+	if (iceUpdateTries > iceUpdateMaxRetries) {
+		lWarning() << "Giving up the pending reINVITE for ICE after " << iceUpdateTries << " tries";
+		resetIceUpdatePendingAction();
+		return 0;
+	}
+	iceUpdateTries++;
+	lInfo() << "Sending the pending reINVITE for ICE in state " << Utils::toString(state) << " (try " << iceUpdateTries
+	        << ")";
+	MediaSessionParams newParams(*getParams());
+	newParams.getPrivate()->setInternalCallUpdate(true);
+	if (q->update(&newParams, CallSession::UpdateMethod::Default, q->isCapabilityNegotiationEnabled()) != 0) {
+		lWarning() << "Failed to send the pending reINVITE for ICE in state " << Utils::toString(state)
+		           << ", keeping it pending";
+		return -1;
+	}
+	iceUpdateOfferPending = true;
+	return -1;
+}
+
+/*
+ * Final response to a local offer: a 2xx clears the pending ICE update flag if that offer carried the selected
+ * candidates. A failure leaves the flag set. After a 491 with a scheduled retry, the retry resends the op's local
+ * description, so the note is kept for the final response to the retry; if a far-end re-INVITE is answered in between,
+ * the retry sends that answer's description and the note is the answer's (see IceService::fillLocalMediaDescription()).
+ */
+void MediaSessionPrivate::onLocalOfferFinalResponse(bool accepted, bool retryScheduled) {
+	if (!accepted && retryScheduled) return;
+	const bool cleared = getStreamsGroup().getIceService().consumeLocalOfferNote(accepted);
+	if (!iceUpdateOfferPending) return;
+	iceUpdateOfferPending = false;
+	if (accepted) {
+		iceUpdateOfferAccepted = cleared;
+	} else {
+		lInfo() << "The pending reINVITE for ICE was not accepted, keeping it pending";
+	}
+}
+
 void MediaSessionPrivate::queueIceGatheringTask(const std::function<LinphoneStatus()> &lambda) {
 	iceDeferedGatheringTasks.push(lambda);
 }
@@ -3486,6 +3682,17 @@ void MediaSessionPrivate::onIceCompleted(BCTBX_UNUSED(IceService &service)) {
 			case CallSession::State::StreamsRunning:
 			case CallSession::State::Paused:
 			case CallSession::State::PausedByRemote: {
+				if (iceUpdatePendingActionQueued) {
+					// The pending action owns the reINVITE for ICE until the far end accepts it: sending one here as
+					// well could make two. Mark the update pending for this completion and run the action now rather
+					// than at the next state change, as a state change would.
+					lInfo() << "ICE completed in state " << Utils::toString(state)
+					        << ", leaving the reINVITE for ICE to the pending action";
+					addIceUpdatePendingAction();
+					shared_ptr<CallSession> sessionRef = q->getSharedFromThis();
+					q->getCore()->doLater([sessionRef, this]() { executePendingActions(); });
+					break;
+				}
 				lInfo() << "Sending reINVITE for Media session (local address " << *q->getLocalAddress()
 				        << " remote address " << *q->getRemoteAddress()
 				        << ") because ICE negotiation has completed successfully.";
@@ -3493,11 +3700,19 @@ void MediaSessionPrivate::onIceCompleted(BCTBX_UNUSED(IceService &service)) {
 				newParams.getPrivate()->setInternalCallUpdate(true);
 				q->update(&newParams, CallSession::UpdateMethod::Default, q->isCapabilityNegotiationEnabled());
 			} break;
+			case CallSession::State::Pausing:
+			case CallSession::State::Resuming:
+				if (getIceCompletionWaitLimitMs() > 0) {
+					addIceUpdatePendingAction();
+					break;
+				}
+				BCTBX_NO_BREAK; /* Intentional no break */
 			default:
 				lWarning() << "Cannot send reINVITE for ICE during state " << state;
 				break;
 		}
 	}
+	cancelIceCompletionWaitLimitTimer();
 	runIceCompletionTasks();
 }
 
@@ -3930,7 +4145,19 @@ LinphoneStatus MediaSessionPrivate::startUpdate(const CallSession::UpdateMethod 
 		op->setLocalMediaDescription(nullptr);
 	}
 	LinphoneStatus result = CallSessionPrivate::startUpdate(method, subject);
-	op->setRetryFunction([this, subject, method]() { this->startUpdate(method, subject); });
+	if (getIceCompletionWaitLimitMs() > 0) {
+		// A 491 retry resends the op's description as it then is, without filling it again. Restore the role this
+		// request had: answering a far-end re-INVITE between the 491 and the retry sets localIsOfferer to false, and
+		// the final response to the retry must reach the pending reINVITE for ICE as the response to a local offer.
+		// Without [sip] ice_completion_wait_limit_ms there is no such update and the retry is upstream's.
+		const bool requestLocalIsOfferer = localIsOfferer;
+		op->setRetryFunction([this, subject, method, requestLocalIsOfferer]() {
+			localIsOfferer = requestLocalIsOfferer;
+			this->startUpdate(method, subject);
+		});
+	} else {
+		op->setRetryFunction([this, subject, method]() { this->startUpdate(method, subject); });
+	}
 
 	if (doNotAddSdpToInvite) {
 		// We are NOT offering, set local media description after sending the call so that we are ready to
@@ -4412,7 +4639,8 @@ MediaSessionPrivate::acceptUpdate(const CallSessionParams *csp, CallSession::Sta
 		// ICE negotiations are ongoing hence the update cannot be accepted immediately - need to wait for the
 		// completition of ICE negotiations
 		lInfo() << "acceptance of incoming reINVITE is deferred to ICE completion completion.";
-		queueIceCompletionTask(acceptCompletionTask);
+		// Not bounded by [sip] ice_completion_wait_limit_ms: no reINVITE for ICE would follow an early answer.
+		queueIceCompletionTask(acceptCompletionTask, false);
 		return 0;
 	}
 	acceptCompletionTask();
@@ -4577,6 +4805,7 @@ MediaSession::MediaSession(const shared_ptr<Core> &core,
 MediaSession::~MediaSession() {
 	L_D();
 	cancelDtmfs();
+	d->cancelIceCompletionWaitLimitTimer();
 	d->freeResources();
 }
 

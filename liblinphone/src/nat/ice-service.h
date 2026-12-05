@@ -104,6 +104,25 @@ public:
 	void setListener(IceServiceListener *listener);
 
 	/*
+	 * Set when a reINVITE for ICE is pending because ICE completed during a pause or a resume. Cleared only when the
+	 * far end accepts a local offer that carries the selected candidate pair, see consumeLocalOfferNote().
+	 */
+	void setIceUpdatePending(bool value) {
+		mIceUpdatePending = value;
+	}
+	bool isIceUpdatePending() const {
+		return mIceUpdatePending;
+	}
+
+	/*
+	 * To be called on the final response to a local offer. fillLocalMediaDescription() notes whether the last filled
+	 * description, which the op sends (again on a 491 retry), carries the selected candidate pair; this consumes the
+	 * note and, if the offer was accepted (2xx) and carried the pair, clears the pending ICE update flag. Returns true
+	 * if the flag was cleared.
+	 */
+	bool consumeLocalOfferNote(bool accepted);
+
+	/*
 	 * Called by streams (who receive oRTP events) to notify ICE related events to the IceService.
 	 * Ideally the IceService should place its own listener to these ortp events, but well oRTP is C and has to be
 	 * simple.
@@ -131,7 +150,7 @@ private:
 	LinphoneCore *getCCore() const;
 	bool iceFoundInMediaDescription(const std::shared_ptr<SalMediaDescription> &md);
 	const struct addrinfo *getIcePreferredStunServerAddrinfo(const struct addrinfo *ai);
-	void updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDescription> &desc);
+	bool updateLocalMediaDescriptionFromIce(std::shared_ptr<SalMediaDescription> &desc);
 	void getIceDefaultAddrAndPort(uint16_t componentID,
 	                              const std::shared_ptr<SalMediaDescription> &md,
 	                              const SalStreamDescription &stream,
@@ -168,6 +187,8 @@ private:
 	bool mKeepCredentialsOnRestart = false;
 	bool mIceWasDisabled = false; // Remember that at some point ICE was disabled by an incoming offer or answer.
 	bool mInsideGatherIceCandidates;
+	bool mIceUpdatePending = false;
+	bool mLocalOfferCarriesSelectedPair = false;
 };
 
 class LINPHONE_INTERNAL_PUBLIC IceServiceListener {

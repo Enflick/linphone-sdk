@@ -177,10 +177,11 @@ protected:
 	bool reinviteOnCancelResponseRequested = false;
 	bool terminatedFromRemote = false;
 
+	void executePendingActions();
+
 private:
 	void completeLog();
 	void createOpTo(const std::shared_ptr<Address> &to);
-	void executePendingActions();
 	void refreshContactAddress();
 	void setCallLogStatusOnTermination();
 

@@ -229,6 +229,7 @@ private:
 	static void extRendererCb(void *userData, const MSPicture *local, const MSPicture *remote);
 #endif // ifdef TEST_EXT_RENDERER
 	static int sendDtmf(void *data, unsigned int revents);
+	static int iceCompletionWaitLimitReached(void *data, unsigned int revents);
 
 	void fixCallParams(std::shared_ptr<SalMediaDescription> &rmd, bool fromOffer);
 	void initializeParamsAccordingToIncomingCallParams() override;
@@ -358,8 +359,16 @@ private:
 	void queueIceGatheringTask(const std::function<LinphoneStatus()> &lambda);
 	void runIceGatheringTasks();
 
-	void queueIceCompletionTask(const std::function<LinphoneStatus()> &lambda);
+	void queueIceCompletionTask(const std::function<LinphoneStatus()> &lambda, bool waitBounded = true);
 	void runIceCompletionTasks();
+	void runBoundedIceCompletionTasks();
+	int getIceCompletionWaitLimitMs() const;
+	void onIceCompletionWaitLimitReached();
+	void cancelIceCompletionWaitLimitTimer();
+	void addIceUpdatePendingAction();
+	LinphoneStatus sendPendingIceUpdate();
+	void resetIceUpdatePendingAction();
+	void onLocalOfferFinalResponse(bool accepted, bool retryScheduled);
 
 	LinphoneMediaDirection computeNewVideoDirection(LinphoneMediaDirection acceptVideoDirection);
 
@@ -393,7 +402,21 @@ private:
 	std::unique_ptr<StunClient> stunClient;
 
 	std::queue<std::function<LinphoneStatus()>> iceDeferedGatheringTasks;
-	std::queue<std::function<LinphoneStatus()>> iceDeferedCompletionTasks;
+	struct IceCompletionTask {
+		std::function<LinphoneStatus()> task;
+		// When false, the task waits for ICE completion whatever [sip] ice_completion_wait_limit_ms is.
+		bool waitBounded;
+	};
+	std::queue<IceCompletionTask> iceDeferedCompletionTasks;
+	belle_sip_source_t *iceCompletionWaitLimitTimer = nullptr;
+	// Bookkeeping of the pending action that sends the reINVITE for ICE when ICE completed during a pause or a resume.
+	bool iceUpdatePendingActionQueued = false;
+	bool iceUpdateOfferPending = false;  // The action's own update waits for its final response.
+	bool iceUpdateOfferAccepted = false; // The far end accepted the action's own update.
+	int iceUpdateTries = 0;
+	// At most 2 re-sends after the first try of the pending reINVITE for ICE, so that a far end that always rejects it
+	// can't cause a reINVITE loop.
+	static constexpr int iceUpdateMaxRetries = 2;
 
 	std::string dtmfSequence;
 	belle_sip_source_t *dtmfTimer = nullptr;
