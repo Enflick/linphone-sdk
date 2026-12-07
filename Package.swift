@@ -15,78 +15,78 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "bctoolbox-ios",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/bctoolbox-ios.xcframework.zip",
-            checksum: "621763594ef5325c03f0dbbc466b81a80df7d2fa82064bfc672b6c702c3a4b7d"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/bctoolbox-ios.xcframework.zip",
+            checksum: "04833b2d574b4278225800d866338a89e3d1c1731808ea9f0dcb6616c4ae0936"
         ),
         .binaryTarget(
             name: "bctoolbox",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/bctoolbox.xcframework.zip",
-            checksum: "ee885c84a7f6a46a0286032d3fdd3a8bf16d095a3d696440eb9dd3e473cf36aa"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/bctoolbox.xcframework.zip",
+            checksum: "54d738824a4bcfb8af3fdca99b35fe3f547b4adf52cbe53422e0b8a83a7196f4"
         ),
         .binaryTarget(
             name: "belcard",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/belcard.xcframework.zip",
-            checksum: "00ef1fa73843a8f73c17ac0ab66c76136dbe258defc7a145389e9eda7344a8e4"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/belcard.xcframework.zip",
+            checksum: "31f2bfe00143cf9e2e4eef2b98d824eaf2045c36b34d25bacc4e1cd39799b043"
         ),
         .binaryTarget(
             name: "belle-sip",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/belle-sip.xcframework.zip",
-            checksum: "5d67367c5f82d35475daacd45888423f6dbd21e8594e027cceae6536d536922b"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/belle-sip.xcframework.zip",
+            checksum: "fa449640c44e1176fd8f0964c116a276ee804e225be1ecbfbe95ff39839126d5"
         ),
         .binaryTarget(
             name: "belr",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/belr.xcframework.zip",
-            checksum: "c5b2612dce3e5795e0387b0c351869dbeaaf8acecb25e7a7715ed216f33d6888"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/belr.xcframework.zip",
+            checksum: "1ad6edac32cb948373d0f4ceb18d9d5f292a55997ca91cde73cb6a39329e31a4"
         ),
         .binaryTarget(
             name: "lime",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/lime.xcframework.zip",
-            checksum: "b5b1bfe8276f886f005266abcbdaee5e9b9f566c07f213cf8ea7a491a7f28406"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/lime.xcframework.zip",
+            checksum: "4fcd4f8fa97d265e1472ca9f4bd21b1bb2067a015a028321c9e02fc9037f2add"
         ),
         .binaryTarget(
             name: "linphone",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/linphone.xcframework.zip",
-            checksum: "1d735dbede8ded48b3b331f9a92f997366c2f560402ae7b17034537c89d6515e"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/linphone.xcframework.zip",
+            checksum: "aa0d8c9d437b790137d60fcf35c2a23730ee50d23e7414549b30df952a4dd1bc"
         ),
         .binaryTarget(
             name: "mbedcrypto",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/mbedcrypto.xcframework.zip",
-            checksum: "af5171f4386cfad9118d412d8a8e08458ee33a8193abfeb19525141e6301da19"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/mbedcrypto.xcframework.zip",
+            checksum: "7a1a41de50a19a0ffc807e15effc42ceecc9d08a7f37382b7b05159b75d1efb4"
         ),
         .binaryTarget(
             name: "mbedtls",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/mbedtls.xcframework.zip",
-            checksum: "ea9a5d8137e1004271b8331cc04e76575a229930a7088d928b6a596e2a10cc45"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/mbedtls.xcframework.zip",
+            checksum: "e1420a7fed2b0702098a789d8657c3fd9dae8776d752ca64635847230dc6a1b0"
         ),
         .binaryTarget(
             name: "mbedx509",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/mbedx509.xcframework.zip",
-            checksum: "e78cd2d52c2bead2c44071fd93b9baf01bb29eb6d6385882c745513080b84c07"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/mbedx509.xcframework.zip",
+            checksum: "5d331fb87d6cc25c031c6a105d187c9141ff0833a9d89d05fe43213f7a200cc2"
         ),
         .binaryTarget(
             name: "mediastreamer2",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/mediastreamer2.xcframework.zip",
-            checksum: "d588fc24279cff258151ffc39fceebef9b667dc066c27c831a05079d807608ae"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/mediastreamer2.xcframework.zip",
+            checksum: "6d288908949501284b363dc33969d56ab3195b579fd3cd82003f097fdaae9e2a"
         ),
         .binaryTarget(
             name: "msamr",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/msamr.xcframework.zip",
-            checksum: "8198f3b1ce9cab55681dee241d3e88110f327737a3afb47164805a1ad20789e4"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/msamr.xcframework.zip",
+            checksum: "220ca630ffda2676e39fb8408dc99720f9087e1884f9926d2e5dedc0152a718f"
         ),
         .binaryTarget(
             name: "mscodec2",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/mscodec2.xcframework.zip",
-            checksum: "5291ff0253b7b0af465b0b8a2223859d5525233d6ce5b616bfd810dbfac817ce"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/mscodec2.xcframework.zip",
+            checksum: "8953236ac5f019a9f972fc5c295e8ff5b5de4a5d274105c8e576634d2ec8d4ad"
         ),
         .binaryTarget(
             name: "msopenh264",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/msopenh264.xcframework.zip",
-            checksum: "2bc363835836322647dfbee2e773a4b9dffc9064eaf44d6719c2f56809f14c6e"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/msopenh264.xcframework.zip",
+            checksum: "64d912db7c302bd02e4b1587fb2544dd2e8aa78d2c0cee931bd256e46b64c41a"
         ),
         .binaryTarget(
             name: "ortp",
-            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.33-25d076001/ortp.xcframework.zip",
-            checksum: "ccac45a9ba48b88ad61b3486dcc5bb9abade1e1fbba07a84047bd7ef000cefab"
+            url: "https://nexus.tools.textnow.io/repository/ios-release/LinphoneSDK/5.5.13-pre.36-f464f2cb4/ortp.xcframework.zip",
+            checksum: "c63f05a45d6d7ae78e1f2ec251389af3620900e9ef686c8aa6f6f95839b7755e"
         ),
         .target(
             name: "linphonesw",
