@@ -1077,6 +1077,170 @@ end:
 	ice_wait_limit_end(marie, pauline, marie_call, pauline_call);
 }
 
+/* Marie's call states, in order, from the moment the recorder is added. */
+static LinphoneCallState ice_wait_limit_marie_states[64];
+static int ice_wait_limit_marie_state_count = 0;
+
+static void ice_wait_limit_record_state(BCTBX_UNUSED(LinphoneCall *call),
+                                        LinphoneCallState cstate,
+                                        BCTBX_UNUSED(const char *message)) {
+	if (ice_wait_limit_marie_state_count < (int)(sizeof(ice_wait_limit_marie_states) / sizeof(LinphoneCallState)))
+		ice_wait_limit_marie_states[ice_wait_limit_marie_state_count++] = cstate;
+}
+
+/* Index of the first recorded state equal to cstate at or after from, or -1. */
+static int ice_wait_limit_find_state(LinphoneCallState cstate, int from) {
+	for (int i = from; i < ice_wait_limit_marie_state_count; i++) {
+		if (ice_wait_limit_marie_states[i] == cstate) return i;
+	}
+	return -1;
+}
+
+/* The audio stream's ICE state is a connection (the selected pair may be host or peer-reflexive). */
+static bool_t ice_wait_limit_audio_ice_connected(LinphoneCall *call) {
+	LinphoneCallStats *stats = linphone_call_get_audio_stats(call);
+	LinphoneIceState state = stats ? linphone_call_stats_get_ice_state(stats) : LinphoneIceStateNotActivated;
+	if (stats) linphone_call_stats_unref(stats);
+	return state == LinphoneIceStateHostConnection || state == LinphoneIceStateReflexiveConnection ||
+	       state == LinphoneIceStateRelayConnection;
+}
+
+/*
+ * The hold window: ICE completes while the call is in Pausing.
+ * A hold stops the streams before it sends its re-INVITE, and ICE only runs while the streams run, so ICE can't run
+ * checks in Pausing. The completion still reaches liblinphone in Pausing when ICE's check list completed before the
+ * hold and its completion event (ORTP_EVENT_ICE_SESSION_PROCESSING_FINISHED, due 1 s after the check list completed)
+ * is due when the hold stops the streams: stopping a stream polls ICE one last time, which posts the event, and
+ * liblinphone handles ICE events at the next iteration, so onIceCompleted() runs in Pausing.
+ * Since the check list completed before the hold built its offer, the hold's re-INVITE already carries the selected
+ * pair (a=remote-candidates).
+ */
+
+/* Repairs ICE, then iterates until Marie's check list completes, and stops there: the completion event is not due. */
+static IceSession *ice_wait_limit_complete_ice_before_hold(LinphoneCoreManager *marie,
+                                                           LinphoneCoreManager *pauline,
+                                                           LinphoneCall *marie_call,
+                                                           LinphoneCall *pauline_call) {
+	IceSession *msession = linphone_call_get_ice_session(marie_call);
+	if (!BC_ASSERT_PTR_NOT_NULL(msession)) return NULL;
+	ice_wait_limit_repair_ice(marie_call, pauline_call);
+	uint64_t start = bctbx_get_cur_time_ms();
+	while (!ice_wait_limit_ice_completed(marie_call) && (bctbx_get_cur_time_ms() - start < 5000)) {
+		wait_for_until(marie->lc, pauline->lc, NULL, 0, 10);
+	}
+	if (!BC_ASSERT_TRUE(ice_wait_limit_ice_completed(marie_call))) return NULL;
+	/* The completion event isn't posted yet: liblinphone hasn't handled the completion. */
+	if (!BC_ASSERT_TRUE(msession->send_event)) return NULL;
+	if (!BC_ASSERT_TRUE(msession->event_value == ORTP_EVENT_ICE_SESSION_PROCESSING_FINISHED)) return NULL;
+	if (!BC_ASSERT_TRUE(linphone_call_get_state(marie_call) == LinphoneCallStreamsRunning)) return NULL;
+	return msession;
+}
+
+/* Without iterating, waits until the completion event is due, then holds. */
+static bool_t ice_wait_limit_hold_when_ice_event_due(LinphoneCall *marie_call, IceSession *msession) {
+	MSTimeSpec now;
+	for (;;) {
+		ms_get_cur_time(&now);
+		if (((now.tv_sec - msession->event_time.tv_sec) * 1000 +
+		     (now.tv_nsec - msession->event_time.tv_nsec) / 1000000) >= 1)
+			break;
+		ms_usleep(1000);
+	}
+	if (!BC_ASSERT_TRUE(msession->send_event)) return FALSE;
+	if (!BC_ASSERT_TRUE(linphone_call_pause(marie_call) == 0)) return FALSE;
+	if (!BC_ASSERT_TRUE(linphone_call_get_state(marie_call) == LinphoneCallPausing)) return FALSE;
+	/* Stopping the streams posted the completion event; liblinphone handles it at the next iteration, in Pausing. */
+	return BC_ASSERT_FALSE(msession->send_event);
+}
+
+/*
+ * The hold is accepted. Pauline silently discards the hold's re-INVITE for 1 s, which keeps Marie in Pausing (its
+ * INVITE is retransmitted) while Marie handles the ICE completion. Pauline then accepts the hold, which carried the
+ * selected pair: Marie reaches Paused and sends no ICE update of its own (its queued one is cleared, since the far end
+ * accepted an offer carrying the selected pair). The call stays held, ICE is completed on both ends, and the resume
+ * works without any ICE update after it.
+ */
+static void call_with_ice_wait_limit_ice_completes_during_pausing(void) {
+	LinphoneCoreManager *marie = ice_wait_limit_core_manager_new(ICE_WAIT_LIMIT_MS, TRUE, FALSE);
+	LinphoneCoreManager *pauline = ice_wait_limit_core_manager_new(ICE_WAIT_LIMIT_MS, TRUE, FALSE);
+	LinphoneCall *marie_call = NULL;
+	LinphoneCall *pauline_call = NULL;
+	LinphoneCallCbs *cbs;
+	IceSession *msession;
+	int updated_by_remote, updating, marie_paused, pauline_paused_by_remote, marie_streams_running,
+	    pauline_streams_running;
+
+	/* lFatal() aborts when the fatal level is enabled. */
+	bctbx_set_log_level_mask("liblinphone", (int)(bctbx_get_log_level_mask("liblinphone") | BCTBX_LOG_FATAL));
+	BC_ASSERT_TRUE(bctbx_log_level_enabled("liblinphone", BCTBX_LOG_FATAL));
+	ice_wait_limit_marie_state_count = 0;
+
+	if (!ice_wait_limit_call(marie, pauline, TRUE, &marie_call, &pauline_call)) goto end;
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 1500);
+	if (!BC_ASSERT_TRUE(ice_wait_limit_ice_running(marie_call))) goto end;
+	if (!(msession = ice_wait_limit_complete_ice_before_hold(marie, pauline, marie_call, pauline_call))) goto end;
+
+	cbs = linphone_factory_create_call_cbs(linphone_factory_get());
+	linphone_call_cbs_set_state_changed(cbs, ice_wait_limit_record_state);
+	linphone_call_add_callbacks(marie_call, cbs);
+	linphone_call_cbs_unref(cbs);
+	updated_by_remote = pauline->stat.number_of_LinphoneCallUpdatedByRemote;
+	updating = marie->stat.number_of_LinphoneCallUpdating;
+	marie_paused = marie->stat.number_of_LinphoneCallPaused;
+	pauline_paused_by_remote = pauline->stat.number_of_LinphoneCallPausedByRemote;
+	ice_wait_limit_discard_incoming(pauline, TRUE);
+	if (!ice_wait_limit_hold_when_ice_event_due(marie_call, msession)) goto end;
+
+	/* Marie handles the ICE completion while in Pausing, and stays there. */
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallPausing, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallPaused, marie_paused, int, "%d");
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallPausedByRemote, pauline_paused_by_remote, int, "%d");
+
+	/* Pauline accepts the hold, whose offer carried the selected pair. */
+	ice_wait_limit_discard_incoming(pauline, FALSE);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallPaused, marie_paused + 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallPausedByRemote,
+	                        pauline_paused_by_remote + 1));
+	BC_ASSERT_GREATER(ice_wait_limit_remote_candidates_in_offer(pauline_call), 0, int, "%d");
+	/* No ICE update follows the hold. */
+	BC_ASSERT_FALSE(wait_for_until(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote,
+	                               updated_by_remote + 1, 4000));
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, updating, int, "%d");
+	/* Pausing, then Paused, and nothing else. */
+	BC_ASSERT_EQUAL(ice_wait_limit_marie_state_count, 2, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallPausing, 0), 0, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallPaused, 0), 1, int, "%d");
+	/* Still held, with ICE completed on both ends. */
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallPaused, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallPausedByRemote, int, "%d");
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(pauline_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(pauline_call));
+
+	/* The resume works, and no ICE update follows it either. */
+	marie_streams_running = marie->stat.number_of_LinphoneCallStreamsRunning;
+	pauline_streams_running = pauline->stat.number_of_LinphoneCallStreamsRunning;
+	BC_ASSERT_EQUAL(linphone_call_resume(marie_call), 0, int, "%d");
+	BC_ASSERT_TRUE(
+	    wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, marie_streams_running + 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning,
+	                        pauline_streams_running + 1));
+	BC_ASSERT_FALSE(wait_for_until(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote,
+	                               updated_by_remote + 1, 3000));
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, updating, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(pauline_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(pauline_call));
+end:
+	ice_wait_limit_discard_incoming(pauline, FALSE);
+	ice_wait_limit_end(marie, pauline, marie_call, pauline_call);
+}
+
 /*
  * ICE completes during Resuming, then Pauline's answer to the resume carries other ICE credentials (Pauline goes back
  * to its first password), which restarts ICE on Marie before the call reaches StreamsRunning. The new run can't
@@ -1127,6 +1291,85 @@ static void ice_wait_limit_iterate_alone(LinphoneCoreManager *mgr) {
 		linphone_core_iterate(mgr->lc);
 		ms_usleep(10000);
 	}
+}
+
+/*
+ * The hold window with the hold rejected: ICE completes while the call is in Pausing (see
+ * call_with_ice_wait_limit_ice_completes_during_pausing()), and Pauline rejects the hold with a 488 before liblinphone
+ * sees it. The far end never accepted the hold's offer, so it doesn't know the selected pair: Marie goes back to
+ * StreamsRunning and then sends the ICE update it held back during Pausing, once, which Pauline accepts.
+ */
+static void call_with_ice_wait_limit_ice_completes_during_pausing_hold_rejected(void) {
+	LinphoneCoreManager *marie = ice_wait_limit_core_manager_new(ICE_WAIT_LIMIT_MS, TRUE, FALSE);
+	LinphoneCoreManager *pauline = ice_wait_limit_core_manager_new(ICE_WAIT_LIMIT_MS, TRUE, FALSE);
+	LinphoneCall *marie_call = NULL;
+	LinphoneCall *pauline_call = NULL;
+	LinphoneCallCbs *cbs;
+	IceSession *msession;
+	int updated_by_remote, updating, marie_streams_running, pauline_paused_by_remote;
+
+	/* lFatal() aborts when the fatal level is enabled. */
+	bctbx_set_log_level_mask("liblinphone", (int)(bctbx_get_log_level_mask("liblinphone") | BCTBX_LOG_FATAL));
+	BC_ASSERT_TRUE(bctbx_log_level_enabled("liblinphone", BCTBX_LOG_FATAL));
+	ice_wait_limit_marie_state_count = 0;
+
+	if (!ice_wait_limit_call(marie, pauline, TRUE, &marie_call, &pauline_call)) goto end;
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 1500);
+	if (!BC_ASSERT_TRUE(ice_wait_limit_ice_running(marie_call))) goto end;
+	if (!(msession = ice_wait_limit_complete_ice_before_hold(marie, pauline, marie_call, pauline_call))) goto end;
+
+	cbs = linphone_factory_create_call_cbs(linphone_factory_get());
+	linphone_call_cbs_set_state_changed(cbs, ice_wait_limit_record_state);
+	linphone_call_add_callbacks(marie_call, cbs);
+	linphone_call_cbs_unref(cbs);
+	updated_by_remote = pauline->stat.number_of_LinphoneCallUpdatedByRemote;
+	updating = marie->stat.number_of_LinphoneCallUpdating;
+	marie_streams_running = marie->stat.number_of_LinphoneCallStreamsRunning;
+	pauline_paused_by_remote = pauline->stat.number_of_LinphoneCallPausedByRemote;
+	ice_wait_limit_answer_requests_with(pauline, 488);
+	if (!ice_wait_limit_hold_when_ice_event_due(marie_call, msession)) goto end;
+
+	/* Marie alone: it handles the ICE completion while in Pausing. */
+	ice_wait_limit_iterate_alone(marie);
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallPausing, int, "%d");
+	/* Pauline alone: it rejects the hold, then handles requests again. */
+	ice_wait_limit_iterate_alone(pauline);
+	ice_wait_limit_answer_requests_with(pauline, 0);
+
+	/* Marie goes back to StreamsRunning, then sends the ICE update. */
+	BC_ASSERT_TRUE(
+	    wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote + 1));
+	BC_ASSERT_TRUE(
+	    wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, marie_streams_running + 2));
+	BC_ASSERT_GREATER(ice_wait_limit_remote_candidates_in_offer(pauline_call), 0, int, "%d");
+	/* Once. */
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 4000);
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote + 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, updating + 1, int, "%d");
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallPausedByRemote, pauline_paused_by_remote, int, "%d");
+	/* Pausing, StreamsRunning (the hold rejected), then the ICE update: Updating, StreamsRunning. */
+	BC_ASSERT_EQUAL(ice_wait_limit_marie_state_count, 4, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallPausing, 0), 0, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallStreamsRunning, 0), 1, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallUpdating, 0), 2, int, "%d");
+	BC_ASSERT_EQUAL(ice_wait_limit_find_state(LinphoneCallStreamsRunning, 2), 3, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallStreamsRunning, int, "%d");
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_ice_completed(pauline_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(marie_call));
+	BC_ASSERT_TRUE(ice_wait_limit_audio_ice_connected(pauline_call));
+
+	/* A hold works afterwards, and no other ICE update follows. */
+	if (!ice_wait_limit_hold(marie, pauline, marie_call)) goto end;
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 3000);
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallUpdatedByRemote, updated_by_remote + 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, updating + 1, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(marie_call), (int)LinphoneCallPaused, int, "%d");
+	BC_ASSERT_EQUAL((int)linphone_call_get_state(pauline_call), (int)LinphoneCallPausedByRemote, int, "%d");
+end:
+	ice_wait_limit_answer_requests_with(pauline, 0);
+	ice_wait_limit_end(marie, pauline, marie_call, pauline_call);
 }
 
 /*
@@ -2022,6 +2265,12 @@ static test_t call_with_ice_tests[] = {
                  "ICE"),
     TEST_ONE_TAG("Call with ICE wait limit, ICE completes during resuming",
                  call_with_ice_wait_limit_ice_completes_during_resuming,
+                 "ICE"),
+    TEST_ONE_TAG("Call with ICE wait limit, ICE completes during pausing",
+                 call_with_ice_wait_limit_ice_completes_during_pausing,
+                 "ICE"),
+    TEST_ONE_TAG("Call with ICE wait limit, ICE completes during pausing, hold rejected",
+                 call_with_ice_wait_limit_ice_completes_during_pausing_hold_rejected,
                  "ICE"),
     TEST_ONE_TAG("Call with ICE wait limit, ICE restarts before the ICE update",
                  call_with_ice_wait_limit_ice_restarts_before_ice_update,
