@@ -546,7 +546,13 @@ int TurnSocket::connect() {
 
 	ms_message("TurnSocket [%p]: connected to turn server %s:%d", this, mClient->mTurnServerIp.c_str(),
 	           mClient->mTurnServerPort);
-	mReady = true;
+	{
+		/* While mReady is false the send thread keeps the queued packets and waits on mQueueCond. mReady is set
+		 * under mSendingLock, where the send thread checks it, so this wake-up cannot be missed. */
+		std::lock_guard<std::mutex> lk(mSendingLock);
+		mReady = true;
+		mQueueCond.signal();
+	}
 
 	return 0;
 }
@@ -744,7 +750,16 @@ void TurnSocket::runSend() {
 	while (mRunning) {
 		std::unique_lock<std::mutex> lk(mSendingLock);
 		mSendThreadSleeping = false;
-		if (!mSendingQueue.empty()) {
+		if (!mReady) {
+			/* Not connected yet: don't pop, keep the packets queued until connect() sets mReady and signals.
+			 * mRunning is checked again under the lock because stop() only signals a thread already sleeping. */
+			if (mRunning) {
+				mSendThreadSleeping = true;
+				mQueueCond.wait(lk);
+				mSendThreadSleeping = false;
+			}
+			lk.unlock();
+		} else if (!mSendingQueue.empty()) {
 			auto p = std::move(mSendingQueue.front());
 			mSendingQueue.pop();
 			lk.unlock();

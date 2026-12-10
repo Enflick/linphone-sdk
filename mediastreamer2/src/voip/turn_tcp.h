@@ -21,6 +21,7 @@
 #ifndef MS_TURN_TCP_H
 #define MS_TURN_TCP_H
 
+#include <atomic>
 #include <condition_variable>
 #include <list>
 #include <map>
@@ -240,7 +241,8 @@ private:
 
 	bool mRunning = false;
 	bool mSendThreadSleeping = false;
-	bool mReady = false;
+	/* Written by the receive thread (connect()/close()), read by the send thread. */
+	std::atomic<bool> mReady{false};
 	bool mError = false;
 	bool mThreadsJoined = false;
 

@@ -48,6 +48,9 @@ extern test_suite_t h26x_tools_test_suite;
 extern test_suite_t double_encryption_test_suite;
 extern test_suite_t smff_test_suite;
 extern test_suite_t noise_suppression_test_suite;
+#ifndef _WIN32
+extern test_suite_t turn_tcp_test_suite;
+#endif
 #ifdef HAVE_PCAP
 extern test_suite_t codec_impl_test_suite;
 extern test_suite_t jitterbuffer_test_suite;
