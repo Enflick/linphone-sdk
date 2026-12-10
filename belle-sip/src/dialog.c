@@ -807,6 +807,12 @@ int belle_sip_dialog_update(belle_sip_dialog_t *obj, belle_sip_transaction_t *tr
 						/* Detach the dialog from the transaction, so that the dialog does not get updated for nothing
 						 * by the killed transaction. */
 						belle_sip_transaction_set_dialog(previous_transaction, NULL);
+						/* No transaction will match a 2xx to a killed INVITE anymore, yet it must be ACKed (RFC 3261
+						 * 13.2.2.4): let the provider do it. */
+						if (BELLE_SIP_OBJECT_IS_INSTANCE_OF(previous_transaction, belle_sip_client_transaction_t) &&
+						    strcmp(belle_sip_transaction_get_method(previous_transaction), "INVITE") == 0) {
+							belle_sip_provider_add_invite_terminated_by_bye(obj->provider, previous_transaction);
+						}
 						belle_sip_transaction_terminate(previous_transaction);
 					}
 				}

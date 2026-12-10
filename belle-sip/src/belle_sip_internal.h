@@ -773,6 +773,7 @@ struct belle_sip_provider {
 	belle_sip_list_t *server_transactions;
 	belle_sip_list_t *dialogs;
 	belle_sip_list_t *auth_contexts;
+	belle_sip_list_t *invites_terminated_by_bye; /*kept to ACK a late 2xx to them*/
 	unsigned short unconditional_answer;
 	unsigned char rport_enabled; /*0 if rport should not be set in via header*/
 	unsigned char nat_helper;
@@ -795,6 +796,7 @@ BELLESIP_EXPORT belle_sip_channel_t *belle_sip_provider_get_channel(belle_sip_pr
                                                                     const belle_sip_hop_t *hop);
 void belle_sip_provider_add_dialog(belle_sip_provider_t *prov, belle_sip_dialog_t *dialog);
 void belle_sip_provider_remove_dialog(belle_sip_provider_t *prov, belle_sip_dialog_t *dialog);
+void belle_sip_provider_add_invite_terminated_by_bye(belle_sip_provider_t *prov, belle_sip_transaction_t *t);
 void belle_sip_provider_release_channel(belle_sip_provider_t *p, belle_sip_channel_t *chan);
 void belle_sip_provider_add_internal_sip_listener(belle_sip_provider_t *p, belle_sip_listener_t *l, int prepend);
 void belle_sip_provider_remove_internal_sip_listener(belle_sip_provider_t *p, belle_sip_listener_t *l);
