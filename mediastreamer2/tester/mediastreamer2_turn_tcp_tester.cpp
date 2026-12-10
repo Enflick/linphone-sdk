@@ -23,20 +23,26 @@
  * client's connection can complete.
  *
  * To hold the connection back, a TCP socket is bound to a port without listen(): connections to it are refused
- * (the client closes and retries every 500 ms) and the port stays reserved. listen() is called later on the same
- * socket to let the client connect.
+ * (the client closes and retries 500 ms later, then backs off) and the port stays reserved. listen() is called later on
+ * the same socket to let the client connect.
  */
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "bctoolbox/crypto.h"
+#include "mediastreamer2/ice.h"
 #include "mediastreamer2/stun.h"
 #include "mediastreamer2_tester.h"
 #include "mediastreamer2_tester_private.h"
@@ -201,7 +207,8 @@ static void packet_queued_too_long_is_purged(void) {
 
 	ms_usleep((kFlowControlMaxTimeMs + 500) * 1000);
 
-	int conn = listenAndAccept(listenFd, kReadTimeoutMs);
+	/* The client's attempts back off (0, 0.5, 1.5, 3.5, 7.5 s): the first one after listen() can be 4 s away. */
+	int conn = listenAndAccept(listenFd, kReadTimeoutMs + 8000);
 	BC_ASSERT_GREATER(conn, 0, int, "%d");
 	if (conn >= 0) {
 		/* Let the client finish connecting and purge A before B is queued (a purge drains the whole queue). */
@@ -349,6 +356,267 @@ static void packet_queued_during_tls_handshake_is_sent(void) {
 	bctbx_signing_key_free(key);
 }
 
+namespace {
+
+/* Same values as connectRetryInitialDelayMs, connectRetryMaxDelayMs and connectMaxAttempts in turn_tcp.h. */
+constexpr int kRetryInitialDelayMs = 500;
+constexpr int kRetryMaxDelayMs = 8000;
+constexpr int kMaxConnectAttempts = 8;
+/* Total wait of the schedule: 500 + 1000 + 2000 + 4000 + 8000 * 3 ms, plus the time of the attempts themselves. */
+constexpr int kGiveUpAfterMs = 31500;
+/* Longer than the longest wait between two attempts: a client this quiet has stopped. */
+constexpr int kQuietMs = 10000;
+constexpr int kBackoffTestTimeoutMs = 60000;
+
+/* The client's TLS layer may write on a connection the server has already reset, and turn_tcp.cpp does not use
+ * MSG_NOSIGNAL: ignore SIGPIPE during these tests, as applications embedding the SDK do. */
+struct SigpipeIgnored {
+	struct sigaction mOld{};
+	SigpipeIgnored() {
+		struct sigaction sa{};
+		sa.sa_handler = SIG_IGN;
+		sigaction(SIGPIPE, &sa, &mOld);
+	}
+	~SigpipeIgnored() {
+		sigaction(SIGPIPE, &mOld, NULL);
+	}
+};
+
+/* A TURN server on 127.0.0.1 whose TLS handshake always fails: it accepts each TCP connection, closes it at once and
+ * records the time. A TLS client (use_ssl) then fails in the handshake, which for TurnSocket::connect() is the same
+ * failure as a rejected (e.g. expired) server certificate, and retries: one accepted connection is one attempt. */
+class FailingTlsServer {
+public:
+	~FailingTlsServer() {
+		stop();
+	}
+	bool start() {
+		mFd = reservePort(&mPort);
+		if (mFd < 0 || listen(mFd, 16) != 0) return false;
+		mRunning = true;
+		mThread = std::thread(&FailingTlsServer::run, this);
+		return true;
+	}
+	void stop() {
+		if (mThread.joinable()) {
+			mRunning = false;
+			mThread.join();
+		}
+		if (mFd >= 0) {
+			close(mFd);
+			mFd = -1;
+		}
+	}
+	int port() const {
+		return mPort;
+	}
+	std::vector<uint64_t> accepts() {
+		std::lock_guard<std::mutex> lk(mLock);
+		return mAccepts;
+	}
+	int count() {
+		std::lock_guard<std::mutex> lk(mLock);
+		return (int)mAccepts.size();
+	}
+	/* Number of connections accepted in [from, to). */
+	int countBetween(uint64_t from, uint64_t to) {
+		std::lock_guard<std::mutex> lk(mLock);
+		int n = 0;
+		for (uint64_t t : mAccepts)
+			if (t >= from && t < to) n++;
+		return n;
+	}
+
+private:
+	void run() {
+		while (mRunning) {
+			struct pollfd pfd{};
+			pfd.fd = mFd;
+			pfd.events = POLLIN;
+			if (poll(&pfd, 1, 20) != 1) continue;
+			int conn = accept(mFd, NULL, NULL);
+			if (conn < 0) continue;
+			uint64_t now = bctbx_get_cur_time_ms();
+			close(conn);
+			std::lock_guard<std::mutex> lk(mLock);
+			mAccepts.push_back(now);
+		}
+	}
+
+	int mFd = -1;
+	int mPort = 0;
+	std::atomic<bool> mRunning{false};
+	std::thread mThread;
+	std::mutex mLock;
+	std::vector<uint64_t> mAccepts;
+};
+
+} // namespace
+
+/*
+ * Drives the ICE path that orphaned TURN clients: every candidate gathering starts with clear_turn_state() (ice.c),
+ * which replaced the context's TCP TURN client without stopping the previous one. The ICE session gathers with TLS
+ * TURN against a server whose handshake always fails, re-gathers the way an ICE restart does (ice_session_reset(), as
+ * liblinphone's IceService::restartSession(), then ice_session_gather_candidates()), and is destroyed the way
+ * liblinphone ends a call (ice_session_destroy()). rtcp-mux is enabled so that only the RTP TURN context gathers: one
+ * TURN client per gathering.
+ * Without the fix the first client keeps reconnecting every 500 ms: between the second gathering and the teardown both
+ * clients connect (about 5 attempts in 1.2 s), and after the teardown the orphan goes on (about 10 attempts in 5 s).
+ * With the fix the first client is stopped when it is replaced, so only the second one connects (attempts at 0 and
+ * 0.5 s), and nothing connects after the teardown.
+ */
+static void orphaned_turn_client_stops_reconnecting(void) {
+	SigpipeIgnored sigpipe;
+	FailingTlsServer server;
+	if (!BC_ASSERT_TRUE(server.start())) return;
+
+	struct sockaddr_in serverAddr{};
+	serverAddr.sin_family = AF_INET;
+	serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	serverAddr.sin_port = htons((uint16_t)server.port());
+
+	RtpSession *rtp = rtp_session_new(RTP_SESSION_SENDRECV);
+	rtp_session_set_local_addr(rtp, "127.0.0.1", -1, -1);
+	rtp_session_enable_rtcp_mux(rtp, TRUE);
+	IceSession *ice = ice_session_new();
+	IceCheckList *cl = ice_check_list_new();
+	ice_check_list_set_rtp_session(cl, rtp);
+	ice_session_add_check_list(ice, cl, 0);
+	ice_session_enable_turn(ice, TRUE);
+	ice_session_set_turn_transport(ice, "tls");
+	ice_session_set_turn_cn(ice, "localhost");
+	RtpTransport *rtptp = NULL;
+	rtp_session_get_transports(rtp, &rtptp, NULL);
+
+	uint64_t firstGathering = bctbx_get_cur_time_ms();
+	BC_ASSERT_TRUE(ice_session_gather_candidates(ice, (struct sockaddr *)&serverAddr, sizeof(serverAddr)));
+	/* Every gathering sets a new TURN endpoint on the RTP transport and does not free the previous one: freed below,
+	 * once nothing uses it, so that the leak checker only sees what this test is about. */
+	RtpTransport *firstEndpoint = rtptp ? meta_rtp_transport_get_endpoint(rtptp) : NULL;
+	BC_ASSERT_PTR_NOT_NULL(firstEndpoint);
+	/* The first client fails at 0 and 0.5 s; at 1.2 s it is waiting before its next attempt. */
+	ms_usleep(1200000);
+
+	uint64_t secondGathering = bctbx_get_cur_time_ms();
+	ice_session_reset(ice, IR_Controlling);
+	BC_ASSERT_TRUE(ice_session_gather_candidates(ice, (struct sockaddr *)&serverAddr, sizeof(serverAddr)));
+	ms_usleep(1200000);
+
+	uint64_t teardown = bctbx_get_cur_time_ms();
+	ice_session_destroy(ice);
+	uint64_t teardownEnd = bctbx_get_cur_time_ms();
+	if (firstEndpoint) firstEndpoint->t_destroy(firstEndpoint);
+	rtp_session_destroy(rtp);
+
+	ms_usleep(5200000);
+	uint64_t end = bctbx_get_cur_time_ms();
+
+	int beforeRegathering = server.countBetween(firstGathering, secondGathering);
+	int afterRegathering = server.countBetween(secondGathering, teardown);
+	/* 200 ms of grace after the teardown for a connection the kernel completed before it but accepted after. */
+	int afterTeardown = server.countBetween(teardownEnd + 200, end);
+	ms_message("orphaned_turn_client_stops_reconnecting: %d attempts after the first gathering, %d after the second "
+	           "one, %d in the 5 s after the teardown (teardown took %llu ms)",
+	           beforeRegathering, afterRegathering, afterTeardown, (unsigned long long)(teardownEnd - teardown));
+	BC_ASSERT_GREATER(beforeRegathering, 1, int, "%d");
+	BC_ASSERT_GREATER(afterRegathering, 1, int, "%d");
+	/* One client only after the second gathering: its attempts at 0 and 0.5 s (and 1.5 s if the sleep overran). */
+	BC_ASSERT_LOWER(afterRegathering, 3, int, "%d");
+	BC_ASSERT_EQUAL(afterTeardown, 0, int, "%d");
+
+	server.stop();
+}
+
+/*
+ * A TLS client against a server whose handshake always fails: the waits between attempts must double from 500 ms up
+ * to 8 s, and after 8 failed attempts the client must give up (no more connections, sendto fails). Without the fix
+ * the client retries every 500 ms forever.
+ */
+static void turn_reconnects_back_off_and_stop(void) {
+	SigpipeIgnored sigpipe;
+	FailingTlsServer server;
+	if (!BC_ASSERT_TRUE(server.start())) return;
+
+	Client c;
+	uint64_t start = bctbx_get_cur_time_ms();
+	clientCreate(c, server.port(), true);
+	/* Wait until no connection came for kQuietMs, at most kBackoffTestTimeoutMs (a client that never gives up). */
+	std::vector<uint64_t> accepts;
+	uint64_t end = start;
+	do {
+		ms_usleep(100000);
+		end = bctbx_get_cur_time_ms();
+		accepts = server.accepts();
+	} while (end - start < (uint64_t)kBackoffTestTimeoutMs &&
+	         (accepts.empty() || end - start < (uint64_t)kGiveUpAfterMs || end - accepts.back() < (uint64_t)kQuietMs));
+
+	int n = (int)accepts.size();
+	ms_message("turn_reconnects_back_off_and_stop: %d connection attempts", n);
+	int violations = 0;
+	uint64_t previous = 0;
+	for (int i = 1; i < n; i++) {
+		uint64_t interval = accepts[i] - accepts[i - 1];
+		ms_message("turn_reconnects_back_off_and_stop: interval %d = %llu ms", i, (unsigned long long)interval);
+		bool ok;
+		if (i == 1) ok = interval >= (uint64_t)(kRetryInitialDelayMs * 8 / 10);
+		/* Until the ceiling, each wait is twice the previous one: accept 1.5x (minus 150 ms of scheduling noise). */
+		else if (previous < (uint64_t)(kRetryMaxDelayMs * 9 / 10)) ok = interval * 2 + 300 >= previous * 3;
+		/* Once the ceiling is reached, no interval may be shorter than it. */
+		else ok = interval >= (uint64_t)(kRetryMaxDelayMs * 9 / 10);
+		if (!ok) {
+			ms_error("turn_reconnects_back_off_and_stop: interval %d (%llu ms) is too short after %llu ms", i,
+			         (unsigned long long)interval, (unsigned long long)previous);
+			violations++;
+		}
+		previous = interval;
+	}
+	BC_ASSERT_EQUAL(violations, 0, int, "%d");
+	BC_ASSERT_GREATER(n, kMaxConnectAttempts - 1, int, "%d");
+	BC_ASSERT_LOWER(n, kMaxConnectAttempts + 1, int, "%d");
+	if (n > 0) {
+		/* Gave up: no connection for longer than the longest wait, and the last one came after the whole schedule. */
+		BC_ASSERT_GREATER((long long)(end - accepts.back()), (long long)kQuietMs, long long, "%lld");
+		BC_ASSERT_GREATER((long long)(accepts.back() - accepts.front()), (long long)kGiveUpAfterMs * 9 / 10, long long,
+		                  "%lld");
+	}
+	uint8_t packet[kPacketSize];
+	makeAllocate(packet, 0x95);
+	BC_ASSERT_EQUAL(clientSend(c, packet, sizeof(packet)), -1, int, "%d");
+
+	uint64_t elapsed = clientDestroy(c);
+	BC_ASSERT_LOWER_STRICT((int)elapsed, 1000, int, "%d");
+	server.stop();
+}
+
+/*
+ * The wait between two connection attempts must not delay stop(): the client is destroyed while it waits 4 s after
+ * its 4th failed attempt, and the destruction must take less than 1 s. Without the fix the wait is a 500 ms sleep, so
+ * this passes too; it guards against a backoff wait that stop() cannot interrupt.
+ */
+static void destroy_during_backoff_wait_is_prompt(void) {
+	SigpipeIgnored sigpipe;
+	FailingTlsServer server;
+	if (!BC_ASSERT_TRUE(server.start())) return;
+
+	Client c;
+	clientCreate(c, server.port(), true);
+	/* Attempts at 0, 0.5, 1.5 and 3.5 s; then the client waits 4 s. */
+	uint64_t deadline = bctbx_get_cur_time_ms() + 15000;
+	while (server.count() < 4 && bctbx_get_cur_time_ms() < deadline)
+		ms_usleep(20000);
+	BC_ASSERT_GREATER(server.count(), 4, int, "%d");
+	/* A failed handshake takes a few ms: 300 ms later the client is in its wait. */
+	ms_usleep(300000);
+
+	uint64_t elapsed = clientDestroy(c);
+	ms_message("destroy_during_backoff_wait_is_prompt: destruction took %llu ms", (unsigned long long)elapsed);
+	BC_ASSERT_LOWER_STRICT((int)elapsed, 1000, int, "%d");
+	int attempts = server.count();
+	ms_usleep(500000);
+	BC_ASSERT_EQUAL(server.count(), attempts, int, "%d");
+	server.stop();
+}
+
 static int tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -365,6 +633,9 @@ static test_t tests[] = {
     TEST_NO_TAG("TCP TURN client destroyed while not connected", destroy_while_not_connected),
     TEST_NO_TAG("TLS TURN packet queued during handshake is sent once connected",
                 packet_queued_during_tls_handshake_is_sent),
+    TEST_NO_TAG("Orphaned TURN client stops reconnecting", orphaned_turn_client_stops_reconnecting),
+    TEST_NO_TAG("TURN reconnects back off and stop", turn_reconnects_back_off_and_stop),
+    TEST_NO_TAG("Destroy during backoff wait returns promptly", destroy_during_backoff_wait_is_prompt),
 };
 
 test_suite_t turn_tcp_test_suite = {

@@ -1318,6 +1318,10 @@ void ms_turn_context_destroy(MSTurnContext *context) {
 	bctbx_list_for_each(context->allowed_peer_addresses, (MSIterateFunc)ms_free);
 	bctbx_list_free(context->allowed_peer_addresses);
 	if (context->turn_tcp_client) ms_turn_tcp_client_destroy(context->turn_tcp_client);
+	/* Clients retired by ICE re-gathering are already stopped; like the current one, they are freed only here, when
+	 * the RTP endpoint no longer uses this context. */
+	bctbx_list_for_each(context->retired_turn_tcp_clients, (MSIterateFunc)ms_turn_tcp_client_destroy);
+	bctbx_list_free(context->retired_turn_tcp_clients);
 	if (context->cn) ms_free(context->cn);
 	if (context->root_certificate) ms_free(context->root_certificate);
 	ms_free(context);
@@ -1483,9 +1487,11 @@ ms_turn_rtp_endpoint_recvfrom(RtpTransport *rtptp, mblk_t *msg, int flags, struc
 	int msgsize = 0;
 
 	if ((context != NULL) && (context->rtp_session != NULL)) {
+		/* Read once: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
+		MSTurnTCPClient *turn_tcp_client = context->turn_tcp_client;
 		// Check first if we received a message from turn tcp
-		if (context->transport != MS_TURN_CONTEXT_TRANSPORT_UDP && context->turn_tcp_client) {
-			msgsize = ms_turn_tcp_client_recvfrom(context->turn_tcp_client, msg, flags, from, fromlen);
+		if (context->transport != MS_TURN_CONTEXT_TRANSPORT_UDP && turn_tcp_client) {
+			msgsize = ms_turn_tcp_client_recvfrom(turn_tcp_client, msg, flags, from, fromlen);
 		}
 
 		// If not use the common way
@@ -1691,8 +1697,10 @@ ms_turn_rtp_endpoint_sendto(RtpTransport *rtptp, mblk_t *msg, int flags, const s
 			}
 		}
 
-		if (send_via_turn_tcp && context->turn_tcp_client) {
-			sub_ret = ms_turn_tcp_client_sendto(context->turn_tcp_client, msg, flags, to, tolen);
+		/* Read once: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
+		MSTurnTCPClient *turn_tcp_client = context->turn_tcp_client;
+		if (send_via_turn_tcp && turn_tcp_client) {
+			sub_ret = ms_turn_tcp_client_sendto(turn_tcp_client, msg, flags, to, tolen);
 		} else {
 			sub_ret = rtp_session_sendto(context->rtp_session, context->type == MS_TURN_CONTEXT_TYPE_RTP, msg, flags,
 			                             to, tolen);

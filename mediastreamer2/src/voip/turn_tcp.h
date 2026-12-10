@@ -231,6 +231,8 @@ private:
 	 * return value: 1-> something happened on the socket;  0->timeout; -1; controller has been notified.
 	 */
 	int waitSocketEvent(ControlSocketPair &controller, ortp_socket_t socket, int milliseconds, int events);
+	/* Wait before the next connection attempt; returns early when stop() notifies the control socket. */
+	void waitBeforeReconnect(int milliseconds);
 	void runSend();
 	void runRead();
 
@@ -239,11 +241,13 @@ private:
 	TurnClient *mClient;
 	int mPort;
 
-	bool mRunning = false;
+	/* Cleared by stop() or by the receive thread when it gives up, read by both threads and by TurnClient::sendto(). */
+	std::atomic<bool> mRunning{false};
 	bool mSendThreadSleeping = false;
 	/* Written by the receive thread (connect()/close()), read by the send thread. */
 	std::atomic<bool> mReady{false};
-	bool mError = false;
+	/* Set by the receive thread (read error) and by the send thread (send error). */
+	std::atomic<bool> mError{false};
 	bool mThreadsJoined = false;
 
 	std::thread mSendingThread;
@@ -262,6 +266,13 @@ private:
 
 	PacketReader mPacketReader;
 	static const constexpr int defaultPollTimeoutMs = 30000;
+	/* After a failed connection attempt (TCP connect or TLS handshake) the receive thread waits
+	 * connectRetryInitialDelayMs, doubling up to connectRetryMaxDelayMs, and gives up after connectMaxAttempts
+	 * consecutive failures (8 attempts: 0.5 + 1 + 2 + 4 + 8 + 8 + 8 = 31.5 s of waiting). Without a limit, a client
+	 * whose server keeps failing (e.g. an expired certificate) reconnected every 500 ms forever. */
+	static const constexpr int connectRetryInitialDelayMs = 500;
+	static const constexpr int connectRetryMaxDelayMs = 8000;
+	static const constexpr int connectMaxAttempts = 8;
 };
 
 class TurnClient {
@@ -275,6 +286,8 @@ public:
 	TurnClient(TurnClient &&) = delete;
 
 	void connect();
+	/* Stops the connection and joins its threads; the client stays usable (sendto() fails, recvfrom() returns 0). */
+	void stop();
 
 	int recvfrom(mblk_t *msg, int flags, struct sockaddr *from, socklen_t *fromlen);
 	int sendto(mblk_t *msg, int flags, const struct sockaddr *to, socklen_t tolen);

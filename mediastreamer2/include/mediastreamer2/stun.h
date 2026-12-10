@@ -220,6 +220,9 @@ typedef struct {
 	MSTurnContextStatistics stats;
 	struct _MSTurnTCPClient *turn_tcp_client;
 	char *cn;
+	/* TCP clients replaced by a new ICE gathering: stopped, but only destroyed with the context because the RTP
+	 * endpoint may still be using them from another thread. */
+	MSList *retired_turn_tcp_clients;
 } MSTurnContext;
 
 #ifdef __cplusplus
@@ -368,6 +371,9 @@ ms_turn_tcp_client_new(MSTurnContext *context, bool_t use_ssl, const char *root_
 MS2_PUBLIC void ms_turn_tcp_client_destroy(MSTurnTCPClient *turn_tcp_client);
 
 MS2_PUBLIC void ms_turn_tcp_client_connect(MSTurnTCPClient *turn_tcp_client);
+/* Closes the connection and joins the client's threads without freeing it: afterwards sendto fails and recvfrom
+ * returns 0. Can be called more than once, and before ms_turn_tcp_client_destroy. */
+MS2_PUBLIC void ms_turn_tcp_client_stop(MSTurnTCPClient *turn_tcp_client);
 
 MS2_PUBLIC int ms_turn_tcp_client_recvfrom(
     MSTurnTCPClient *turn_tcp_client, mblk_t *msg, int flags, struct sockaddr *from, socklen_t *fromlen);

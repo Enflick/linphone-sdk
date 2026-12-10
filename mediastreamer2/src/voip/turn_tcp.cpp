@@ -55,6 +55,10 @@ extern "C" void ms_turn_tcp_client_connect(MSTurnTCPClient *turn_tcp_client) {
 	((TurnClient *)turn_tcp_client)->connect();
 }
 
+extern "C" void ms_turn_tcp_client_stop(MSTurnTCPClient *turn_tcp_client) {
+	((TurnClient *)turn_tcp_client)->stop();
+}
+
 extern "C" int ms_turn_tcp_client_recvfrom(
     MSTurnTCPClient *turn_tcp_client, mblk_t *msg, int flags, struct sockaddr *from, socklen_t *fromlen) {
 	return ((TurnClient *)turn_tcp_client)->recvfrom(msg, flags, from, fromlen);
@@ -614,18 +618,26 @@ void TurnSocket::stop() {
 	}
 	mSendingLock.unlock();
 
+	/* stop() may run several times (ms_turn_tcp_client_stop(), then ~TurnClient and ~TurnSocket), and the threads may
+	 * already have exited on their own (runRead() gave up or hit a read error): join() still returns at once then. */
 	if (!mThreadsJoined) {
-		mSendingThread.join();
-		mReceivingThread.join();
+		if (mSendingThread.joinable()) mSendingThread.join();
+		if (mReceivingThread.joinable()) mReceivingThread.join();
 		close();
 		mThreadsJoined = true;
 	}
 
-	while (!mSendingQueue.empty())
-		mSendingQueue.pop();
-
-	while (!mReceivingQueue.empty())
-		mReceivingQueue.pop();
+	/* A stopped client may still be used by TurnClient::sendto()/recvfrom() from another thread: take the locks. */
+	{
+		std::lock_guard<std::mutex> lk(mSendingLock);
+		while (!mSendingQueue.empty())
+			mSendingQueue.pop();
+	}
+	{
+		std::lock_guard<std::mutex> lk(mReceivingLock);
+		while (!mReceivingQueue.empty())
+			mReceivingQueue.pop();
+	}
 }
 
 int TurnSocket::turnPoll(ortp_socket_t socket, int milliseconds, int events) {
@@ -669,6 +681,13 @@ int TurnSocket::waitSocketEvent(ControlSocketPair &controller, ortp_socket_t soc
 	if (pfd[0].revents != 0) return 1;
 	BCTBX_SLOGE << "TurnSocket: should not happen." << getSocketError();
 	return -1;
+}
+
+void TurnSocket::waitBeforeReconnect(int milliseconds) {
+	/* Like waitSocketEvent(): stop() notifies the control socket, which ends the wait; the event is consumed. */
+	if (turnPoll(mRecvControlSocket.getSocket(), milliseconds, POLLIN) > 0) {
+		mRecvControlSocket.cleanEvent();
+	}
 }
 
 void TurnSocket::processRead() {
@@ -799,10 +818,27 @@ void TurnSocket::runSend() {
 }
 
 void TurnSocket::runRead() {
+	int failedConnects = 0;
+	int retryDelayMs = connectRetryInitialDelayMs;
+
 	while (mRunning) {
 		if (mSocket == INVALID_SOCKET) {
 			if (connect() < 0) {
-				ms_usleep(500000);
+				/* stop() may have interrupted connect() and consumed its control event: don't wait then. */
+				if (!mRunning) break;
+				if (++failedConnects >= connectMaxAttempts) {
+					ms_error(
+					    "TurnSocket [%p]: giving up the TURN connection to %s:%d after %d failed attempts, sending "
+					    "through it will fail",
+					    this, mClient->mTurnServerIp.c_str(), mClient->mTurnServerPort, failedConnects);
+					mRunning = false;
+					break;
+				}
+				waitBeforeReconnect(retryDelayMs);
+				retryDelayMs = retryDelayMs * 2 < connectRetryMaxDelayMs ? retryDelayMs * 2 : connectRetryMaxDelayMs;
+			} else {
+				failedConnects = 0;
+				retryDelayMs = connectRetryInitialDelayMs;
 			}
 		} else {
 			processRead();
@@ -813,12 +849,26 @@ void TurnSocket::runRead() {
 				mSslLock.unlock();
 				/*
 				 * No need to reconnect, this should not happen.
-				 * TODO: notify the error to the upper layer, as the Turn context may decide to restart entirely if the
-				 * disconnection is not expected.
+				 * The upper layer sees the error through TurnClient::sendto(), which fails once mRunning is false; a
+				 * new ICE gathering replaces this client with a new one.
 				 */
+				/* processRead() also reports an error when stop() interrupts it: only log a real loss. */
+				if (mRunning) {
+					ms_warning("TurnSocket [%p]: connection to TURN server lost, not reconnecting; sending through it "
+					           "will fail",
+					           this);
+				}
 				mRunning = false;
 			}
 		}
+	}
+
+	/* The loop also ends without stop() (give-up or read error): wake the send thread so that it sees mRunning false
+	 * and exits too. mRunning was cleared before taking the lock, and the send thread checks it under this lock before
+	 * waiting, so the wake-up cannot be missed. */
+	{
+		std::lock_guard<std::mutex> lk(mSendingLock);
+		mQueueCond.signal();
 	}
 }
 
@@ -839,8 +889,12 @@ TurnClient::TurnClient(MSTurnContext *context, bool useSsl, std::string rootCert
 }
 
 TurnClient::~TurnClient() {
-	if (mTurnConnection) mTurnConnection->stop();
+	stop();
 	if (mRng) bctbx_rng_context_free(mRng);
+}
+
+void TurnClient::stop() {
+	if (mTurnConnection) mTurnConnection->stop();
 }
 
 void TurnClient::connect() {

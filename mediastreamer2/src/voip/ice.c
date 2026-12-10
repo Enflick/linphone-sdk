@@ -964,23 +964,22 @@ static void clear_turn_state(RtpTransport *rtptp, MSTurnContext *context) {
 	}
 
 	if (context->turn_tcp_client) {
-		// TODO: Currently this code just nulls the ptr to the last TURN client but notably
-		// does NOT free the memory.
+		// The previous TURN client is retired, not destroyed here.
 		//
-		// This is because there is another thread also using the client to send RTP,
-		// so this is tricky to sync properly. Additionally just just trying _set_endpoint
-		// to null stop that thread leads to some one-way audio issues during the call,
-		// which does not seem easy to fix.
+		// The RTP endpoint (ms_turn_rtp_endpoint_sendto/recvfrom) runs on another thread (the ticker) and may be
+		// using the old pointer right now, so it can't be freed yet. Setting the endpoint to NULL to stop that thread
+		// (meta_rtp_transport_set_endpoint(rtptp, NULL)) is not an option either: it caused one-way audio during calls.
 		//
-		// However just nulling the ptr seems to work without issue, and allow reconnects
-		// still using ICE and TCP-TURN, but we leak memory :(
-		//
-		// This is the minimal code needed to stop the RTP and free the TURN client
-		// meta_rtp_transport_set_endpoint(rtptp, NULL);
-		// ms_turn_tcp_client_destroy(context->turn_tcp_client);
-
+		// Just dropping the pointer leaked the client with its two threads, which kept reconnecting every 500 ms
+		// forever, even after the Core was destroyed, when the TURN server could not be reached or failed the TLS
+		// handshake. So the client is stopped now (connection closed, threads joined: it never reconnects, its sendto
+		// fails and its recvfrom returns 0) and kept on the context's retired list until ms_turn_context_destroy(),
+		// which frees it along with the current one.
+		MSTurnTCPClient *retired = context->turn_tcp_client;
 		(void)rtptp;
 		context->turn_tcp_client = NULL;
+		ms_turn_tcp_client_stop(retired);
+		context->retired_turn_tcp_clients = bctbx_list_append(context->retired_turn_tcp_clients, retired);
 	}
 
 	// clear all TURN state to avoid stale nonce error
