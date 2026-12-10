@@ -68,7 +68,16 @@ void rtp_signal_table_emit(RtpSignalTable *table) {
 }
 
 void rtp_signal_table_emit2(RtpSignalTable *table, void *arg) {
-	rtp_signal_table_emit3(table, arg, NULL);
+	/* Do not route through emit3: a NULL arg is a valid value here (telephone-event 0 is the digit '0'),
+	 * and emit3 would then move user_data into the argument slot. */
+	for (int i = 0, c = 0; c < table->count; i++) {
+		bctbx_mutex_lock(&table->callback_mutex);
+		if (table->callback[i].cb != NULL) {
+			c++;
+			table->callback[i].cb(table->session, arg, table->callback[i].user_data, NULL);
+		}
+		bctbx_mutex_unlock(&table->callback_mutex);
+	}
 }
 
 void rtp_signal_table_emit3(RtpSignalTable *table, void *arg1, void *arg2) {
