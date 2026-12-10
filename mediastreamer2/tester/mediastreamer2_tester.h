@@ -62,6 +62,9 @@ extern test_suite_t baudot_test_suite;
 #if TARGET_OS_MAC || TARGET_OS_IPHONE
 int apple_main(int argc, char *argv[]);
 #endif
+#if TARGET_OS_IPHONE
+extern test_suite_t iounit_route_change_test_suite;
+#endif
 
 MSWebCam *mediastreamer2_tester_get_mire_webcam(MSWebCamManager *mgr);
 MSWebCam *mediastreamer2_tester_get_mire(MSFactory *factory);

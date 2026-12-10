@@ -132,6 +132,9 @@ void mediastreamer2_tester_init(void (*ftester_printf)(int level, const char *fm
 #ifdef ENABLE_BAUDOT
 	bc_tester_add_suite(&baudot_test_suite);
 #endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+	bc_tester_add_suite(&iounit_route_change_test_suite);
+#endif
 }
 
 void mediastreamer2_tester_uninit(void) {
