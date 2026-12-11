@@ -260,12 +260,11 @@ static MSSndCardDeviceType deduceDeviceTypeFromAudioPortType(AVAudioSessionPort 
 	return MS_SND_CARD_DEVICE_TYPE_UNKNOWN;
 }
 
-static bool apply_current_route_to_default_snd_card(MSSndCard *card){
+/* Same as apply_current_route_to_default_snd_card() but with an already fetched route: does no AVAudioSession call. */
+static bool apply_route_to_default_snd_card(MSSndCard *card, AVAudioSessionRouteDescription *currentRoute){
 	bool changed = false;
 	if (!(ms_snd_card_get_capabilities(card) & MS_SND_CARD_CAP_FOLLOWS_SYSTEM_POLICY)) return false;
-	AVAudioSession *audioSession = [AVAudioSession sharedInstance];
-	AVAudioSessionRouteDescription *currentRoute = [audioSession currentRoute];
-	
+
 	bool currentOutputIsSpeaker = (currentRoute.outputs.count > 0 && strcmp(currentRoute.outputs[0].portType.UTF8String, AVAudioSessionPortBuiltInSpeaker.UTF8String) == 0);
 	if (currentOutputIsSpeaker){
 		changed = card->device_type != MS_SND_CARD_DEVICE_TYPE_SPEAKER;
@@ -278,6 +277,11 @@ static bool apply_current_route_to_default_snd_card(MSSndCard *card){
 	card->device_type = dt;
 	AUCard::get(card)->mPortName = [currentRoute.inputs[0].portName UTF8String];
 	return changed;
+}
+
+static bool apply_current_route_to_default_snd_card(MSSndCard *card){
+	if (!(ms_snd_card_get_capabilities(card) & MS_SND_CARD_CAP_FOLLOWS_SYSTEM_POLICY)) return false;
+	return apply_route_to_default_snd_card(card, [[AVAudioSession sharedInstance] currentRoute]);
 }
 
 static int apply_sound_card_to_audio_session(MSSndCard * newCard) {
@@ -814,12 +818,26 @@ static bool_t check_audio_unit_up_task(void *user_data){
 			break;
 		default: {}
 	}
-	if (![au_holder ms_snd_card] || ![au_holder read_filter]) {
+
+	/*
+	 * Teardown runs on another thread: au_read_uninit() clears read_filter under the holder mutex before
+	 * ms_filter_destroy() frees the filter, and destroy_audio_unit() clears ms_snd_card under it before dropping the
+	 * holder's ref. So take one snapshot of both and notify under that mutex: what we see stays valid until we unlock.
+	 * Lock order: the holder mutex is a leaf w.r.t. Core Audio (AudioOutputUnitStop/AudioUnitUninitialize/
+	 * AudioComponentInstanceDispose/setActive are never called with it held), and only in-memory work plus
+	 * ms_filter_notify() run under it here (the route was fetched above), so this cannot deadlock with AURemoteIO::Stop.
+	 * The observer stays registered: the holder is a process-wide singleton reused by every call, and with this
+	 * snapshot it can no longer reach a destroyed filter.
+	 */
+	[au_holder mutex_lock];
+	MSSndCard * previousCard = [au_holder ms_snd_card];
+	MSFilter * readFilter = [au_holder read_filter];
+	if (!previousCard || !readFilter) {
+		[au_holder mutex_unlock];
 		ms_message("[IOS Audio Route Change]  Audio unit not initialized, ignore route change");
 		return;
 	}
 
-	MSSndCard * previousCard = [au_holder ms_snd_card];
 	MSAudioRouteChangedEvent ev;
 	memset(&ev, 0, sizeof (ev));
 	ev.need_update_device_list = [au_holder interacted_with_bluetooth_since_last_devices_reload];
@@ -868,20 +886,20 @@ static bool_t check_audio_unit_up_task(void *user_data){
 		}
 		default: {}
 	}
-	if (au_holder.ms_snd_card){
-		/* update the default card current device type */
-		if (ms_snd_card_get_capabilities(au_holder.ms_snd_card) & MS_SND_CARD_CAP_FOLLOWS_SYSTEM_POLICY){
-			if (apply_current_route_to_default_snd_card(au_holder.ms_snd_card)){
-				ev.need_update_device_list = TRUE;
-			}
+	/* update the default card current device type */
+	if (ms_snd_card_get_capabilities(previousCard) & MS_SND_CARD_CAP_FOLLOWS_SYSTEM_POLICY){
+		if (apply_route_to_default_snd_card(previousCard, currentRoute)){
+			ev.need_update_device_list = TRUE;
 		}
 	}
 	if ( !(ev.has_new_input || ev.has_new_output || ev.need_update_device_list) ) {
+		[au_holder mutex_unlock];
 		ms_message("[IOS Audio Route Change] Audio unit already matches the new audio route, skipping");
 		return;
 	}
-	
-	ms_filter_notify([au_holder read_filter], MS_AUDIO_ROUTE_CHANGED, &ev);
+
+	ms_filter_notify(readFilter, MS_AUDIO_ROUTE_CHANGED, &ev);
+	[au_holder mutex_unlock];
 }
 @end
 
