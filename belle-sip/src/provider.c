@@ -93,11 +93,16 @@ static void finalize_transactions(const belle_sip_list_t *l) {
 
 /* An INVITE whose client transaction was terminated by a BYE before its final response. */
 typedef struct invite_terminated_by_bye {
+	belle_sip_provider_t *provider;
 	belle_sip_request_t *invite;
-	uint64_t expiry_time; /*ms*/
+	belle_sip_source_t *timer; /*forgets the INVITE when it fires*/
+	int64_t window_ms;         /*64*T1*/
+	bool_t got_2xx;
 } invite_terminated_by_bye_t;
 
 static void invite_terminated_by_bye_destroy(invite_terminated_by_bye_t *item) {
+	belle_sip_main_loop_remove_source(item->provider->stack->ml, item->timer);
+	belle_sip_object_unref(item->timer);
 	belle_sip_object_unref(item->invite);
 	belle_sip_free(item);
 }
@@ -225,36 +230,34 @@ static int belle_sip_auth_context_find_by_nonce(const void *elem, const void *no
 	return strcmp(a->nonce, (const char *)nonce_value);
 }
 
-static void belle_sip_provider_purge_invites_terminated_by_bye(belle_sip_provider_t *p) {
-	uint64_t now = belle_sip_time_ms();
-	belle_sip_list_t *elem = p->invites_terminated_by_bye;
-	while (elem) {
-		belle_sip_list_t *next = elem->next;
-		invite_terminated_by_bye_t *item = (invite_terminated_by_bye_t *)elem->data;
-		if (now >= item->expiry_time) {
-			invite_terminated_by_bye_destroy(item);
-			p->invites_terminated_by_bye = belle_sip_list_delete_link(p->invites_terminated_by_bye, elem);
-		}
-		elem = next;
-	}
+static int invite_terminated_by_bye_on_timer(invite_terminated_by_bye_t *item) {
+	belle_sip_provider_t *p = item->provider;
+	belle_sip_message("Provider [%p]: forgetting INVITE [%p] terminated by a BYE, %s.", p, item->invite,
+	                  item->got_2xx ? "64*T1 after its first 2xx" : "no 2xx within 64*T1");
+	p->invites_terminated_by_bye = belle_sip_list_remove(p->invites_terminated_by_bye, item);
+	invite_terminated_by_bye_destroy(item);
+	return BELLE_SIP_STOP;
 }
 
 /*
  * A BYE terminates the pending INVITE client transaction of its dialog, so a 2xx to that INVITE, and its
  * retransmissions, match no transaction anymore. The UAC must still ACK each of them (RFC 3261 13.2.2.4), or the far
- * end retransmits the 2xx and fails its call. Keep the INVITE as long as its transaction would have waited for 2xx
- * retransmissions (Timer M).
+ * end retransmits the 2xx and fails its call. Keep the INVITE as its transaction would have been kept: 64*T1 to get a
+ * first 2xx, then, from that first 2xx, 64*T1 for its retransmissions (Timer M, RFC 6026).
  */
 void belle_sip_provider_add_invite_terminated_by_bye(belle_sip_provider_t *p, belle_sip_transaction_t *t) {
 	invite_terminated_by_bye_t *item = belle_sip_new0(invite_terminated_by_bye_t);
-	belle_sip_provider_purge_invites_terminated_by_bye(p);
+	item->provider = p;
 	item->invite = (belle_sip_request_t *)belle_sip_object_ref(belle_sip_transaction_get_request(t));
-	item->expiry_time = belle_sip_time_ms() + 64 * (uint64_t)belle_sip_transaction_get_timer_config(t)->T1;
+	item->window_ms = 64 * (int64_t)belle_sip_transaction_get_timer_config(t)->T1;
+	item->timer =
+	    belle_sip_main_loop_create_timeout(p->stack->ml, (belle_sip_source_func_t)invite_terminated_by_bye_on_timer,
+	                                       item, (unsigned int)item->window_ms, "INVITE terminated by BYE");
 	p->invites_terminated_by_bye = belle_sip_list_prepend(p->invites_terminated_by_bye, item);
 }
 
-static belle_sip_request_t *belle_sip_provider_find_invite_terminated_by_bye(belle_sip_provider_t *p,
-                                                                             belle_sip_response_t *resp) {
+static invite_terminated_by_bye_t *belle_sip_provider_find_invite_terminated_by_bye(belle_sip_provider_t *p,
+                                                                                    belle_sip_response_t *resp) {
 	belle_sip_header_via_t *via = belle_sip_message_get_header_by_type(resp, belle_sip_header_via_t);
 	belle_sip_header_cseq_t *cseq = belle_sip_message_get_header_by_type(resp, belle_sip_header_cseq_t);
 	int code = belle_sip_response_get_status_code(resp);
@@ -266,15 +269,15 @@ static belle_sip_request_t *belle_sip_provider_find_invite_terminated_by_bye(bel
 	branch = belle_sip_header_via_get_branch(via);
 	method = belle_sip_header_cseq_get_method(cseq);
 	if (!branch || !method || strcmp(method, "INVITE") != 0) return NULL;
-	belle_sip_provider_purge_invites_terminated_by_bye(p);
 	for (elem = p->invites_terminated_by_bye; elem != NULL; elem = elem->next) {
-		belle_sip_request_t *invite = ((invite_terminated_by_bye_t *)elem->data)->invite;
-		belle_sip_header_via_t *invite_via = belle_sip_message_get_header_by_type(invite, belle_sip_header_via_t);
-		belle_sip_header_cseq_t *invite_cseq = belle_sip_message_get_header_by_type(invite, belle_sip_header_cseq_t);
+		invite_terminated_by_bye_t *item = (invite_terminated_by_bye_t *)elem->data;
+		belle_sip_header_via_t *invite_via = belle_sip_message_get_header_by_type(item->invite, belle_sip_header_via_t);
+		belle_sip_header_cseq_t *invite_cseq =
+		    belle_sip_message_get_header_by_type(item->invite, belle_sip_header_cseq_t);
 		const char *invite_branch = invite_via ? belle_sip_header_via_get_branch(invite_via) : NULL;
 		if (invite_branch && invite_cseq && strcmp(invite_branch, branch) == 0 &&
 		    belle_sip_header_cseq_get_seq_number(invite_cseq) == belle_sip_header_cseq_get_seq_number(cseq)) {
-			return invite;
+			return item;
 		}
 	}
 	return NULL;
@@ -320,14 +323,19 @@ belle_sip_provider_send_ack_for_2xx(belle_sip_provider_t *p, belle_sip_request_t
 
 static void belle_sip_provider_dispatch_response(belle_sip_provider_t *p, belle_sip_response_t *msg) {
 	belle_sip_client_transaction_t *t;
-	belle_sip_request_t *invite;
+	invite_terminated_by_bye_t *item;
 	t = belle_sip_provider_find_matching_client_transaction(p, msg);
 
-	if (!t && (invite = belle_sip_provider_find_invite_terminated_by_bye(p, msg)) != NULL) {
+	if (!t && (item = belle_sip_provider_find_invite_terminated_by_bye(p, msg)) != NULL) {
 		/* Not passed up: no transaction, dialog or call is waiting for it. */
 		belle_sip_message("Provider [%p]: 2xx for INVITE [%p] whose transaction was terminated by a BYE, sending ACK.",
-		                  p, invite);
-		belle_sip_provider_send_ack_for_2xx(p, invite, msg);
+		                  p, item->invite);
+		if (!item->got_2xx) {
+			/* Like Timer M, the retransmission window starts at the first 2xx, not at the BYE. */
+			item->got_2xx = TRUE;
+			belle_sip_source_set_timeout_int64(item->timer, item->window_ms);
+		}
+		belle_sip_provider_send_ack_for_2xx(p, item->invite, msg);
 		return;
 	}
 

@@ -7515,13 +7515,20 @@ sip_far_end_run(sip_far_end_t *fe, LinphoneCore *lc, int timeout_ms, int *counte
 
 /*
  * A call puts the far end on hold (re-INVITE) and hangs up (BYE) before the far end answers the re-INVITE.
- * The far end then sends the 200 OK for the re-INVITE and right behind it the 200 OK for the BYE, and retransmits the
- * first one (RFC 3261 13.3.1.4) until it gets an ACK; most retransmissions arrive once the caller released the call.
- * The caller must ACK each of these 200 OK (RFC 3261 13.2.2.4), send no other BYE and no new INVITE, and release the
- * call once. The far end is a raw UDP socket, which counts what the caller sends it.
+ * The far end then, first_ok_delay_ms after it got the BYE, sends the 200 OK for the re-INVITE and right behind it the
+ * 200 OK for the BYE, and retransmits the first one (RFC 3261 13.3.1.4) after each of the given delays; at least
+ * min_oks_after_release of the retransmissions arrive once the caller released the call. The caller must ACK each of
+ * these 200 OK (RFC 3261 13.2.2.4), send no other BYE and no new INVITE, and release the call once. If late_ok_delay_ms
+ * is not 0, the far end sends one more 200 OK that long after the last retransmission, which must not be ACKed: it
+ * comes after the caller stopped waiting for retransmissions. t1_ms, if not 0, is the caller's T1. The far end is a raw
+ * UDP socket, which counts what the caller sends it.
  */
-static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
-	const int retransmission_delays_ms[] = {500, 1000, 2000, 4000, 4000};
+static void reinvite_200ok_acked_after_hangup_base(int t1_ms,
+                                                   int first_ok_delay_ms,
+                                                   const int *retransmission_delays_ms,
+                                                   size_t retransmissions,
+                                                   int min_oks_after_release,
+                                                   int late_ok_delay_ms) {
 	LinphoneCoreManager *marie = direct_udp_core_manager_new();
 	LinphoneAddress *callee_addr = NULL;
 	LinphoneCall *marie_call;
@@ -7531,11 +7538,15 @@ static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
 	socklen_t socket_sslen = sizeof(socket_ss);
 	char *callee_uri = NULL, *sdp = NULL, *invite_ok = NULL, *reinvite_sdp = NULL, *reinvite_ok = NULL;
 	int socket_port, invite_cseq, reinvite_cseq, bye_cseq;
-	int reinvite_oks = 0, reinvite_oks_after_release = 0;
+	int reinvite_oks = 0, reinvite_oks_after_release = 0, acks_before_late_ok = 0;
 	size_t i;
 
 	memset(&fe, 0, sizeof(fe));
 	fe.sock = (bctbx_socket_t)-1;
+	if (t1_ms > 0) {
+		belle_sip_timer_config_t timer_config = {t1_ms, 4000, 0, 5000};
+		belle_sip_stack_set_timer_config(sal_get_stack_impl(linphone_core_get_sal(marie->lc)), &timer_config);
+	}
 
 	/* The far end: a raw UDP socket on a random port. */
 	socket_ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", 0);
@@ -7579,7 +7590,9 @@ static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
 	BC_ASSERT_GREATER_STRICT(bye_cseq, reinvite_cseq, int, "%d");
 	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 0, int, "%d");
 
-	/* The 200 OK for the re-INVITE, and right behind it the 200 OK for the BYE. */
+	/* The 200 OK for the re-INVITE, and right behind it the 200 OK for the BYE. Until then, BYE retransmissions are
+	 * ignored. */
+	if (first_ok_delay_ms > 0) sip_far_end_run(&fe, marie->lc, first_ok_delay_ms, NULL, 0, NULL);
 	reinvite_sdp = sip_message_build_sdp_answer(fe.reinvite, socket_port, 2, "recvonly");
 	if (!BC_ASSERT_PTR_NOT_NULL(reinvite_sdp)) goto end;
 	fe.reinvite_ack_cseq = bctbx_strdup_printf("CSeq: %d ACK\r\n", reinvite_cseq);
@@ -7588,21 +7601,29 @@ static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
 	reinvite_oks++;
 	sip_socket_answer_request(fe.sock, fe.bye, "200 OK", (struct sockaddr *)&fe.caller_ss, fe.caller_sslen);
 
-	/* The far end retransmits the 200 OK for the re-INVITE, with the RFC 3261 back-off (T1 = 500 ms, T2 = 4 s). */
-	for (i = 0; i < sizeof(retransmission_delays_ms) / sizeof(retransmission_delays_ms[0]); i++) {
+	/* The far end retransmits the 200 OK for the re-INVITE. */
+	for (i = 0; i < retransmissions; i++) {
 		sip_far_end_run(&fe, marie->lc, retransmission_delays_ms[i], NULL, 0, NULL);
 		if (marie->stat.number_of_LinphoneCallReleased > 0) reinvite_oks_after_release++;
 		sip_far_end_send(&fe, reinvite_ok);
 		reinvite_oks++;
 	}
 	sip_far_end_run(&fe, marie->lc, 1500, NULL, 0, NULL);
+	acks_before_late_ok = fe.reinvite_acks;
+	if (late_ok_delay_ms > 0) {
+		sip_far_end_run(&fe, marie->lc, late_ok_delay_ms - 1500, NULL, 0, NULL);
+		ms_message("Far end sends a 200 OK for the re-INVITE that must not be ACKed anymore");
+		sip_far_end_send(&fe, reinvite_ok);
+		sip_far_end_run(&fe, marie->lc, 1500, NULL, 0, NULL);
+	}
 
 	ms_message(
 	    "Far end sent %d 200 OK for the re-INVITE (%d after the call was released), got %d well-formed ACK "
 	    "for them and %d malformed, %d ACK for the INVITE, %d other ACK, %d BYE (%d with a Reason), %d new INVITE",
 	    reinvite_oks, reinvite_oks_after_release, fe.reinvite_acks, fe.bad_reinvite_acks, fe.invite_acks, fe.other_acks,
 	    fe.byes, fe.byes_with_reason, fe.new_invites);
-	BC_ASSERT_GREATER(reinvite_oks_after_release, 3, int, "%d");
+	BC_ASSERT_GREATER(reinvite_oks_after_release, min_oks_after_release, int, "%d");
+	BC_ASSERT_EQUAL(acks_before_late_ok, reinvite_oks, int, "%d");
 	BC_ASSERT_EQUAL(fe.reinvite_acks, reinvite_oks, int, "%d");
 	BC_ASSERT_EQUAL(fe.bad_reinvite_acks, 0, int, "%d");
 	BC_ASSERT_EQUAL(fe.invite_acks, 1, int, "%d");
@@ -7631,6 +7652,26 @@ end:
 	bctbx_free(reinvite_ok);
 	if (callee_addr) linphone_address_unref(callee_addr);
 	linphone_core_manager_destroy(marie);
+}
+
+/* The far end answers the re-INVITE at once, and retransmits with the RFC 3261 back-off (T1 = 500 ms, T2 = 4 s). */
+static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
+	const int retransmission_delays_ms[] = {500, 1000, 2000, 4000, 4000};
+	reinvite_200ok_acked_after_hangup_base(
+	    0, 0, retransmission_delays_ms, sizeof(retransmission_delays_ms) / sizeof(retransmission_delays_ms[0]), 3, 0);
+}
+
+/*
+ * The far end answers the re-INVITE 3 s after the BYE (as when the first BYE is lost and the far end answers before a
+ * retransmission of it arrives), with T1 = 100 ms (64*T1 = 6.4 s). Its last retransmission, 4.7 s after its first 200
+ * OK and 7.7 s after the BYE, is within 64*T1 of the first 200 OK but not of the BYE: the caller must ACK it. A 200 OK
+ * sent 7.4 s after the first one, past 64*T1, must not be ACKed.
+ */
+static void reinvite_200ok_sent_late_and_retransmissions_acked_after_hangup(void) {
+	const int retransmission_delays_ms[] = {100, 200, 400, 800, 1600, 1600};
+	reinvite_200ok_acked_after_hangup_base(100, 3000, retransmission_delays_ms,
+	                                       sizeof(retransmission_delays_ms) / sizeof(retransmission_delays_ms[0]), 2,
+	                                       2700);
 }
 
 static void call_logs_migrate(void) {
@@ -9854,6 +9895,8 @@ static test_t call2_tests[] = {
                 late_200ok_for_invite_after_early_dialog_deleted_by_final_error),
     TEST_NO_TAG("re-INVITE 200 OK and its retransmissions ACKed after hangup",
                 reinvite_200ok_and_retransmissions_acked_after_hangup),
+    TEST_NO_TAG("re-INVITE 200 OK sent late after hangup and its retransmissions ACKed",
+                reinvite_200ok_sent_late_and_retransmissions_acked_after_hangup),
     TEST_NO_TAG("Call log storage migration from rc to db", call_logs_migrate),
     TEST_NO_TAG("Call log storage in sqlite database", call_logs_sqlite_storage),
     TEST_NO_TAG("Call with custom RTP Modifier", call_with_custom_rtp_modifier),
