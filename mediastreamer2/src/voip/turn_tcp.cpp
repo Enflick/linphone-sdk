@@ -128,6 +128,13 @@ int PacketReader::parseData(std::unique_ptr<Packet> rawPacket) {
 		case WaitingHeader:
 			return parsePacket(std::move(rawPacket));
 			break;
+		case PartialHeader:
+			/* Complete the header held from the previous read(s) with this one and parse them together: the header may
+			 * still be incomplete, and its body and other messages may follow. */
+			mCurPacket->concat(rawPacket);
+			mState = WaitingHeader;
+			return parsePacket(std::move(mCurPacket));
+			break;
 		case Continuation:
 			return processContinuationPacket(std::move(rawPacket));
 			break;
@@ -156,12 +163,22 @@ int PacketReader::parsePacket(std::unique_ptr<Packet> packet) {
 	bool channelData = false;
 
 	while (p < pEnd) {
-		size_t remainingSize;
+		size_t remainingSize = (size_t)(pEnd - p);
 
 		channelData = (ms_turn_context_get_state(mContext) >= MS_TURN_CONTEXT_STATE_BINDING_CHANNEL) && (*p & 0x40);
 
 		header = p;
 		headerSize = channelData ? 4 : 20;
+
+		if (remainingSize < headerSize) {
+			// The read ended inside the header, maybe inside its length field: keep the partial header and complete it
+			// with the next read
+			mState = PartialHeader;
+			packet->addReadOffset(header - packet->data());
+			mCurPacket = std::move(packet);
+			break;
+		}
+
 		datalen = paddedLen = ntohs(*((uint16_t *)(p + sizeof(uint16_t))));
 
 		if (channelData && (datalen + 4) % 4 != 0) {
@@ -172,7 +189,7 @@ int PacketReader::parsePacket(std::unique_ptr<Packet> packet) {
 		}
 
 		p += headerSize;
-		remainingSize = (size_t)(pEnd - p);
+		remainingSize -= headerSize;
 
 		if (paddedLen > remainingSize) {
 			mState = Continuation;
