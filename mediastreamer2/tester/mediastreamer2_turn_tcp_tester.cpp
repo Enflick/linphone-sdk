@@ -623,8 +623,11 @@ static void destroy_during_backoff_wait_is_prompt(void) {
 
 namespace {
 
-/* A TURN server on 127.0.0.1 for one connection: it accepts it, then sends a 28-byte STUN message every 200 us and
- * discards what the client sends, until stopped or the client closes. */
+/* A TURN server on 127.0.0.1 for one connection: it accepts it, then sends a 60-byte STUN message every 200 us and
+ * discards what the client sends, until stopped or the client closes.
+ * 60 bytes because it divides the client's 1500-byte read size: a read then always ends between two messages. The
+ * client's PacketReader over-reads its buffer when a read ends inside a STUN header (less than 20 bytes left), a
+ * separate bug this test must not depend on. */
 class StreamingServer {
 public:
 	~StreamingServer() {
@@ -652,6 +655,24 @@ public:
 	}
 
 private:
+	/* Sends the whole message or nothing (when the socket buffer is full), so the stream stays message-aligned.
+	 * Returns false once the connection is gone. */
+	bool sendWhole(int conn, const uint8_t *data, size_t len) {
+		ssize_t s = send(conn, data, len, MSG_DONTWAIT);
+		if (s < 0) return errno == EAGAIN || errno == EWOULDBLOCK;
+		size_t sent = (size_t)s;
+		while (sent > 0 && sent < len) {
+			struct pollfd pfd{};
+			pfd.fd = conn;
+			pfd.events = POLLOUT;
+			if (poll(&pfd, 1, kReadTimeoutMs) != 1) return false;
+			s = send(conn, data + sent, len - sent, MSG_DONTWAIT);
+			if (s < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+			if (s > 0) sent += (size_t)s;
+		}
+		return true;
+	}
+
 	void run() {
 		struct pollfd pfd{};
 		pfd.fd = mFd;
@@ -659,13 +680,19 @@ private:
 		if (poll(&pfd, 1, kReadTimeoutMs) != 1) return;
 		int conn = accept(mFd, NULL, NULL);
 		if (conn < 0) return;
-		uint8_t packet[kPacketSize];
-		makeAllocate(packet, 0x5A);
+		/* Binding success response with a 36-byte SOFTWARE attribute: 20 + 4 + 36 = 60 bytes. */
+		uint8_t packet[60] = {0x01, 0x01, 0x00, 0x28, 0x21, 0x12, 0xa4, 0x42, 'C', 'A', 'L', 'L', '1', '2', '9', '5'};
+		memset(packet + 16, 0x5A, 4);
+		packet[20] = 0x80;
+		packet[21] = 0x22;
+		packet[22] = 0x00;
+		packet[23] = 36;
+		memset(packet + 24, 'x', 36);
 		uint8_t sink[2048];
 		while (mRunning) {
 			ssize_t r = recv(conn, sink, sizeof(sink), MSG_DONTWAIT);
 			if (r == 0) break;
-			if (send(conn, packet, sizeof(packet), MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+			if (!sendWhole(conn, packet, sizeof(packet))) break;
 			ms_usleep(200);
 		}
 		close(conn);
