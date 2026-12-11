@@ -963,24 +963,23 @@ static void clear_turn_state(RtpTransport *rtptp, MSTurnContext *context) {
 		return;
 	}
 
-	if (context->turn_tcp_client) {
-		// TODO: Currently this code just nulls the ptr to the last TURN client but notably
-		// does NOT free the memory.
+	MSTurnTCPClient *retired = ms_turn_context_get_turn_tcp_client(context);
+	if (retired) {
+		// The previous TURN client is retired, not destroyed here.
 		//
-		// This is because there is another thread also using the client to send RTP,
-		// so this is tricky to sync properly. Additionally just just trying _set_endpoint
-		// to null stop that thread leads to some one-way audio issues during the call,
-		// which does not seem easy to fix.
+		// The RTP endpoint (ms_turn_rtp_endpoint_sendto/recvfrom) runs on another thread (the ticker) and may be
+		// using the old pointer right now, so it can't be freed yet. Setting the endpoint to NULL to stop that thread
+		// (meta_rtp_transport_set_endpoint(rtptp, NULL)) is not an option either: it caused one-way audio during calls.
 		//
-		// However just nulling the ptr seems to work without issue, and allow reconnects
-		// still using ICE and TCP-TURN, but we leak memory :(
-		//
-		// This is the minimal code needed to stop the RTP and free the TURN client
-		// meta_rtp_transport_set_endpoint(rtptp, NULL);
-		// ms_turn_tcp_client_destroy(context->turn_tcp_client);
-
+		// Just dropping the pointer leaked the client with its two threads, which kept reconnecting every 500 ms
+		// forever, even after the Core was destroyed, when the TURN server could not be reached or failed the TLS
+		// handshake. So the client is stopped now (connection closed, threads joined: it never reconnects, its sendto
+		// fails and its recvfrom returns 0) and kept on the context's retired list until ms_turn_context_destroy(),
+		// which frees it along with the current one.
 		(void)rtptp;
-		context->turn_tcp_client = NULL;
+		ms_turn_context_set_turn_tcp_client(context, NULL);
+		ms_turn_tcp_client_stop(retired);
+		context->retired_turn_tcp_clients = bctbx_list_append(context->retired_turn_tcp_clients, retired);
 	}
 
 	// clear all TURN state to avoid stale nonce error
@@ -1022,12 +1021,15 @@ static bool_t ice_check_list_gather_candidates(IceCheckList *cl, Session_Index *
 
 				// TN patch - we always use TCP when TURN is enabled
 				{
-					if (!cl->rtp_turn_context->turn_tcp_client) {
-						cl->rtp_turn_context->turn_tcp_client = ms_turn_tcp_client_new(
+					MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(cl->rtp_turn_context);
+					if (!turn_tcp_client) {
+						turn_tcp_client = ms_turn_tcp_client_new(
 						    cl->rtp_turn_context, cl->rtp_turn_context->transport == MS_TURN_CONTEXT_TRANSPORT_TLS,
 						    cl->rtp_turn_context->root_certificate);
+						/* Published with release semantics: the ticker may read it at once (RTP endpoint). */
+						ms_turn_context_set_turn_tcp_client(cl->rtp_turn_context, turn_tcp_client);
 					}
-					ms_turn_tcp_client_connect(cl->rtp_turn_context->turn_tcp_client);
+					ms_turn_tcp_client_connect(turn_tcp_client);
 				}
 			}
 			memset(source_addr_str, 0, sizeof(source_addr_str));
@@ -1068,12 +1070,15 @@ static bool_t ice_check_list_gather_candidates(IceCheckList *cl, Session_Index *
 
 				// TN patch - we always use TCP when TURN is enabled
 				{
-					if (!cl->rtcp_turn_context->turn_tcp_client) {
-						cl->rtcp_turn_context->turn_tcp_client = ms_turn_tcp_client_new(
+					MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(cl->rtcp_turn_context);
+					if (!turn_tcp_client) {
+						turn_tcp_client = ms_turn_tcp_client_new(
 						    cl->rtcp_turn_context, cl->rtcp_turn_context->transport == MS_TURN_CONTEXT_TRANSPORT_TLS,
 						    cl->rtcp_turn_context->root_certificate);
+						/* Published with release semantics: the ticker may read it at once (RTP endpoint). */
+						ms_turn_context_set_turn_tcp_client(cl->rtcp_turn_context, turn_tcp_client);
 					}
-					ms_turn_tcp_client_connect(cl->rtcp_turn_context->turn_tcp_client);
+					ms_turn_tcp_client_connect(turn_tcp_client);
 				}
 			}
 			memset(source_addr_str, 0, sizeof(source_addr_str));

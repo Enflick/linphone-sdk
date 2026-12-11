@@ -164,6 +164,10 @@ if(ZLIB_FOUND)
 	list(APPEND SOURCE_FILES_CXX smff_tester.cpp)
 endif()
 
+if(NOT WIN32)
+	list(APPEND SOURCE_FILES_CXX mediastreamer2_turn_tcp_tester.cpp)
+endif()
+
 set(SOURCE_FILES_OBJC )
 
 add_definitions(
