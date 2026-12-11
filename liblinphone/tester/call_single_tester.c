@@ -7227,6 +7227,36 @@ end:
 	if (pauline) linphone_core_manager_destroy(pauline);
 }
 
+/*
+ * Builds a response to the given INVITE, with a Contact and the given To-tag (unless the To already has one, as in a
+ * re-INVITE), and an SDP body if not NULL.
+ */
+static char *sip_message_build_invite_response(
+    const char *invite, const char *status_line, const char *to_tag, int contact_port, const char *sdp) {
+	char *via = sip_message_copy_header_line(invite, "Via");
+	char *from = sip_message_copy_header_line(invite, "From");
+	char *to_hdr = sip_message_copy_header_line(invite, "To");
+	char *call_id = sip_message_copy_header_line(invite, "Call-ID");
+	char *cseq = sip_message_copy_header_line(invite, "CSeq");
+	char *tag_param = strstr(to_hdr, ";tag=") ? bctbx_strdup("") : bctbx_strdup_printf(";tag=%s", to_tag);
+	char *body = sdp ? bctbx_strdup_printf("Content-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+	                                       (int)strlen(sdp), sdp)
+	                 : bctbx_strdup("Content-Length: 0\r\n\r\n");
+	char *response;
+	size_t to_len = strlen(to_hdr);
+	if (to_len >= 2) to_hdr[to_len - 2] = '\0'; /* Drop the CRLF, to append the tag. */
+	response = bctbx_strdup_printf("SIP/2.0 %s\r\n%s%s%s%s\r\n%s%sContact: <sip:callee@127.0.0.1:%d>\r\n%s",
+	                               status_line, via, from, to_hdr, tag_param, call_id, cseq, contact_port, body);
+	bctbx_free(body);
+	bctbx_free(tag_param);
+	bctbx_free(via);
+	bctbx_free(from);
+	bctbx_free(to_hdr);
+	bctbx_free(call_id);
+	bctbx_free(cseq);
+	return response;
+}
+
 /* Sends a response to the given INVITE, with a To-tag and a Contact, from a raw UDP socket. */
 static void sip_socket_send_invite_response(bctbx_socket_t sock,
                                             const char *invite,
@@ -7235,24 +7265,9 @@ static void sip_socket_send_invite_response(bctbx_socket_t sock,
                                             int contact_port,
                                             const struct sockaddr *to,
                                             socklen_t tolen) {
-	char *via = sip_message_copy_header_line(invite, "Via");
-	char *from = sip_message_copy_header_line(invite, "From");
-	char *to_hdr = sip_message_copy_header_line(invite, "To");
-	char *call_id = sip_message_copy_header_line(invite, "Call-ID");
-	char *cseq = sip_message_copy_header_line(invite, "CSeq");
-	char *response;
-	size_t to_len = strlen(to_hdr);
-	if (to_len >= 2) to_hdr[to_len - 2] = '\0'; /* Drop the CRLF, to append the tag. */
-	response = bctbx_strdup_printf("SIP/2.0 %s\r\n%s%s%s;tag=%s\r\n%s%sContact: <sip:callee@127.0.0.1:%d>\r\n"
-	                               "Content-Length: 0\r\n\r\n",
-	                               status_line, via, from, to_hdr, to_tag, call_id, cseq, contact_port);
+	char *response = sip_message_build_invite_response(invite, status_line, to_tag, contact_port, NULL);
 	bctbx_sendto(sock, response, strlen(response), 0, to, tolen);
 	bctbx_free(response);
-	bctbx_free(via);
-	bctbx_free(from);
-	bctbx_free(to_hdr);
-	bctbx_free(call_id);
-	bctbx_free(cseq);
 }
 
 /*
@@ -7362,6 +7377,301 @@ end:
 	bctbx_free(callee_uri);
 	if (callee_addr) linphone_address_unref(callee_addr);
 	linphone_core_manager_destroy(marie);
+}
+
+/* Returns the CSeq number of a SIP message, or -1. */
+static int sip_message_get_cseq_number(const char *msg) {
+	const char *cseq = strstr(msg, "\r\nCSeq:");
+	return cseq ? atoi(cseq + 7) : -1;
+}
+
+/* Tells whether two SIP messages have the same, non empty, first "<name>: ..." header line. */
+static bool_t sip_message_same_header_line(const char *msg1, const char *msg2, const char *name) {
+	char *line1 = sip_message_copy_header_line(msg1, name);
+	char *line2 = sip_message_copy_header_line(msg2, name);
+	bool_t same = line1[0] != '\0' && strcmp(line1, line2) == 0;
+	bctbx_free(line1);
+	bctbx_free(line2);
+	return same;
+}
+
+/* Builds an SDP answer to the audio offer of a SIP message, with the offer's first payload type. */
+static char *sip_message_build_sdp_answer(const char *msg, int rtp_port, int version, const char *direction) {
+	const char *mline = strstr(msg, "\r\nm=audio ");
+	const char *rtpmap;
+	char *rtpmap_prefix;
+	char *rtpmap_line;
+	char *answer;
+	char proto[64];
+	int payload_type;
+	if (!mline || sscanf(mline + 2, "m=audio %*d %63s %d", proto, &payload_type) != 2) return NULL;
+	rtpmap_prefix = bctbx_strdup_printf("\r\na=rtpmap:%d ", payload_type);
+	rtpmap = strstr(mline, rtpmap_prefix);
+	bctbx_free(rtpmap_prefix);
+	rtpmap_line =
+	    rtpmap ? bctbx_strdup_printf("%.*s\r\n", (int)strcspn(rtpmap + 2, "\r\n"), rtpmap + 2) : bctbx_strdup("");
+	answer = bctbx_strdup_printf("v=0\r\no=callee 1 %d IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+	                             "m=audio %d %s %d\r\n%sa=%s\r\n",
+	                             version, rtp_port, proto, payload_type, rtpmap_line, direction);
+	bctbx_free(rtpmap_line);
+	return answer;
+}
+
+/* The far end of a call, played by a raw UDP socket: what it got from the caller, and the ACKs it counted. */
+typedef struct {
+	bctbx_socket_t sock;
+	struct sockaddr_storage caller_ss;
+	socklen_t caller_sslen;
+	char *invite;            /* The first INVITE. */
+	char *reinvite;          /* The re-INVITE. */
+	char *bye;               /* The first BYE, which the test answers. */
+	char *invite_ack_cseq;   /* The CSeq line of an ACK for the 200 OK to the INVITE. */
+	char *reinvite_ack_cseq; /* The CSeq line of an ACK for the 200 OK to the re-INVITE. */
+	char *ack_request_line;  /* The start of an ACK's request line: the Request-URI is the 200 OK's Contact. */
+	int invite_acks;
+	int reinvite_acks; /* Well-formed ACKs for the 200 OK to the re-INVITE. */
+	int bad_reinvite_acks;
+	int other_acks;
+	int new_invites; /* INVITEs other than the INVITE and the re-INVITE and their retransmissions. */
+	int byes;        /* BYEs with distinct CSeqs. */
+	int byes_with_reason;
+} sip_far_end_t;
+
+/* An ACK for the 200 OK to the re-INVITE: Request-URI from the Contact, the dialog's tags and Call-ID, a new branch. */
+static bool_t sip_far_end_reinvite_ack_is_well_formed(const sip_far_end_t *fe, const char *ack) {
+	char *to = sip_message_copy_header_line(ack, "To");
+	bool_t ok = strncmp(ack, fe->ack_request_line, strlen(fe->ack_request_line)) == 0 &&
+	            strstr(to, ";tag=callee-tag") != NULL && sip_message_same_header_line(ack, fe->reinvite, "Call-ID") &&
+	            sip_message_same_header_line(ack, fe->reinvite, "From") &&
+	            !sip_message_same_header_line(ack, fe->reinvite, "Via");
+	bctbx_free(to);
+	return ok;
+}
+
+/* Reads and counts what the caller sent to the far end. A BYE other than the first one is answered at once. */
+static void sip_far_end_read(sip_far_end_t *fe) {
+	char buf[8192];
+	struct sockaddr_storage from_ss;
+	socklen_t from_sslen = sizeof(from_ss);
+	ssize_t len;
+	while ((len = bctbx_recvfrom(fe->sock, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from_ss, &from_sslen)) > 0) {
+		buf[len] = '\0';
+		if (strncmp(buf, "INVITE ", 7) == 0) {
+			if (!fe->invite) {
+				fe->invite = bctbx_strdup(buf);
+				memcpy(&fe->caller_ss, &from_ss, from_sslen);
+				fe->caller_sslen = from_sslen;
+			} else if (sip_message_same_header_line(buf, fe->invite, "CSeq")) {
+				/* A retransmission. */
+			} else if (!fe->reinvite) {
+				fe->reinvite = bctbx_strdup(buf);
+			} else if (!sip_message_same_header_line(buf, fe->reinvite, "CSeq")) {
+				fe->new_invites++;
+			}
+		} else if (strncmp(buf, "ACK ", 4) == 0) {
+			char *cseq = sip_message_copy_header_line(buf, "CSeq");
+			if (fe->invite_ack_cseq && strcmp(cseq, fe->invite_ack_cseq) == 0) {
+				fe->invite_acks++;
+			} else if (fe->reinvite_ack_cseq && strcmp(cseq, fe->reinvite_ack_cseq) == 0) {
+				if (sip_far_end_reinvite_ack_is_well_formed(fe, buf)) fe->reinvite_acks++;
+				else fe->bad_reinvite_acks++;
+			} else {
+				fe->other_acks++;
+			}
+			bctbx_free(cseq);
+		} else if (strncmp(buf, "BYE ", 4) == 0) {
+			if (fe->bye && sip_message_same_header_line(buf, fe->bye, "CSeq")) {
+				/* A retransmission. */
+			} else {
+				fe->byes++;
+				if (strstr(buf, "\r\nReason:")) fe->byes_with_reason++;
+				if (!fe->bye) fe->bye = bctbx_strdup(buf);
+				else sip_socket_answer_request(fe->sock, buf, "200 OK", (struct sockaddr *)&from_ss, from_sslen);
+			}
+		} /* Anything else, such as RTP, is ignored. */
+		from_sslen = sizeof(from_ss);
+	}
+}
+
+static void sip_far_end_send(const sip_far_end_t *fe, const char *msg) {
+	bctbx_sendto(fe->sock, msg, strlen(msg), 0, (const struct sockaddr *)&fe->caller_ss, fe->caller_sslen);
+}
+
+/*
+ * Runs the caller's core and the far end for timeout_ms, or until *counter reaches value, or until *msg is set.
+ * Returns FALSE on a timeout while waiting for a counter or a message.
+ */
+static bool_t
+sip_far_end_run(sip_far_end_t *fe, LinphoneCore *lc, int timeout_ms, int *counter, int value, char **msg) {
+	uint64_t begin = bctbx_get_cur_time_ms();
+	do {
+		linphone_core_iterate(lc);
+		sip_far_end_read(fe);
+		if ((counter && *counter >= value) || (msg && *msg)) return TRUE;
+		ms_usleep(10000);
+	} while (bctbx_get_cur_time_ms() - begin < (uint64_t)timeout_ms);
+	return !counter && !msg;
+}
+
+/*
+ * A call puts the far end on hold (re-INVITE) and hangs up (BYE) before the far end answers the re-INVITE.
+ * The far end then, first_ok_delay_ms after it got the BYE, sends the 200 OK for the re-INVITE and right behind it the
+ * 200 OK for the BYE, and retransmits the first one (RFC 3261 13.3.1.4) after each of the given delays; at least
+ * min_oks_after_release of the retransmissions arrive once the caller released the call. The caller must ACK each of
+ * these 200 OK (RFC 3261 13.2.2.4), send no other BYE and no new INVITE, and release the call once. If late_ok_delay_ms
+ * is not 0, the far end sends one more 200 OK that long after the last retransmission, which must not be ACKed: it
+ * comes after the caller stopped waiting for retransmissions. t1_ms, if not 0, is the caller's T1. The far end is a raw
+ * UDP socket, which counts what the caller sends it.
+ */
+static void reinvite_200ok_acked_after_hangup_base(int t1_ms,
+                                                   int first_ok_delay_ms,
+                                                   const int *retransmission_delays_ms,
+                                                   size_t retransmissions,
+                                                   int min_oks_after_release,
+                                                   int late_ok_delay_ms) {
+	LinphoneCoreManager *marie = direct_udp_core_manager_new();
+	LinphoneAddress *callee_addr = NULL;
+	LinphoneCall *marie_call;
+	sip_far_end_t fe;
+	struct addrinfo *socket_ai = NULL;
+	struct sockaddr_storage socket_ss;
+	socklen_t socket_sslen = sizeof(socket_ss);
+	char *callee_uri = NULL, *sdp = NULL, *invite_ok = NULL, *reinvite_sdp = NULL, *reinvite_ok = NULL;
+	int socket_port, invite_cseq, reinvite_cseq, bye_cseq;
+	int reinvite_oks = 0, reinvite_oks_after_release = 0, acks_before_late_ok = 0;
+	size_t i;
+
+	memset(&fe, 0, sizeof(fe));
+	fe.sock = (bctbx_socket_t)-1;
+	if (t1_ms > 0) {
+		belle_sip_timer_config_t timer_config = {t1_ms, 4000, 0, 5000};
+		belle_sip_stack_set_timer_config(sal_get_stack_impl(linphone_core_get_sal(marie->lc)), &timer_config);
+	}
+
+	/* The far end: a raw UDP socket on a random port. */
+	socket_ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", 0);
+	if (!BC_ASSERT_PTR_NOT_NULL(socket_ai)) goto end;
+	fe.sock = (bctbx_socket_t)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (!BC_ASSERT_TRUE(fe.sock != (bctbx_socket_t)-1)) goto end;
+	if (!BC_ASSERT_TRUE(bind(fe.sock, socket_ai->ai_addr, (socklen_t)socket_ai->ai_addrlen) == 0)) goto end;
+	if (!BC_ASSERT_TRUE(getsockname(fe.sock, (struct sockaddr *)&socket_ss, &socket_sslen) == 0)) goto end;
+	socket_port = ntohs(((struct sockaddr_in *)&socket_ss)->sin_port);
+	bctbx_socket_set_non_blocking(fe.sock);
+	fe.ack_request_line = bctbx_strdup_printf("ACK sip:callee@127.0.0.1:%d", socket_port);
+
+	/* The call: the far end answers the INVITE with a 200 OK and gets its ACK. */
+	callee_uri = bctbx_strdup_printf("sip:callee@127.0.0.1:%d;transport=udp", socket_port);
+	callee_addr = linphone_address_new(callee_uri);
+	marie_call = linphone_core_invite_address(marie->lc, callee_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_call)) goto end;
+	if (!BC_ASSERT_TRUE(sip_far_end_run(&fe, marie->lc, 5000, NULL, 0, &fe.invite))) goto end;
+	sdp = sip_message_build_sdp_answer(fe.invite, socket_port, 1, "sendrecv");
+	if (!BC_ASSERT_PTR_NOT_NULL(sdp)) goto end;
+	invite_cseq = sip_message_get_cseq_number(fe.invite);
+	fe.invite_ack_cseq = bctbx_strdup_printf("CSeq: %d ACK\r\n", invite_cseq);
+	invite_ok = sip_message_build_invite_response(fe.invite, "200 OK", "callee-tag", socket_port, sdp);
+	sip_far_end_send(&fe, invite_ok);
+	if (!BC_ASSERT_TRUE(
+	        sip_far_end_run(&fe, marie->lc, 5000, &marie->stat.number_of_LinphoneCallStreamsRunning, 1, NULL)))
+		goto end;
+	BC_ASSERT_TRUE(sip_far_end_run(&fe, marie->lc, 2000, &fe.invite_acks, 1, NULL));
+
+	/* The hold. The far end keeps the re-INVITE unanswered, and the caller hangs up. */
+	linphone_call_pause(marie_call);
+	if (!BC_ASSERT_TRUE(sip_far_end_run(&fe, marie->lc, 5000, NULL, 0, &fe.reinvite))) goto end;
+	BC_ASSERT_EQUAL(linphone_call_get_state(marie_call), LinphoneCallPausing, int, "%d");
+	linphone_call_terminate(marie_call);
+	if (!BC_ASSERT_TRUE(sip_far_end_run(&fe, marie->lc, 5000, NULL, 0, &fe.bye))) goto end;
+	reinvite_cseq = sip_message_get_cseq_number(fe.reinvite);
+	bye_cseq = sip_message_get_cseq_number(fe.bye);
+	ms_message("Far end got the INVITE with CSeq %d, the re-INVITE with CSeq %d, the BYE with CSeq %d", invite_cseq,
+	           reinvite_cseq, bye_cseq);
+	BC_ASSERT_GREATER_STRICT(reinvite_cseq, invite_cseq, int, "%d");
+	BC_ASSERT_GREATER_STRICT(bye_cseq, reinvite_cseq, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 0, int, "%d");
+
+	/* The 200 OK for the re-INVITE, and right behind it the 200 OK for the BYE. Until then, BYE retransmissions are
+	 * ignored. */
+	if (first_ok_delay_ms > 0) sip_far_end_run(&fe, marie->lc, first_ok_delay_ms, NULL, 0, NULL);
+	reinvite_sdp = sip_message_build_sdp_answer(fe.reinvite, socket_port, 2, "recvonly");
+	if (!BC_ASSERT_PTR_NOT_NULL(reinvite_sdp)) goto end;
+	fe.reinvite_ack_cseq = bctbx_strdup_printf("CSeq: %d ACK\r\n", reinvite_cseq);
+	reinvite_ok = sip_message_build_invite_response(fe.reinvite, "200 OK", "callee-tag", socket_port, reinvite_sdp);
+	sip_far_end_send(&fe, reinvite_ok);
+	reinvite_oks++;
+	sip_socket_answer_request(fe.sock, fe.bye, "200 OK", (struct sockaddr *)&fe.caller_ss, fe.caller_sslen);
+
+	/* The far end retransmits the 200 OK for the re-INVITE. */
+	for (i = 0; i < retransmissions; i++) {
+		sip_far_end_run(&fe, marie->lc, retransmission_delays_ms[i], NULL, 0, NULL);
+		if (marie->stat.number_of_LinphoneCallReleased > 0) reinvite_oks_after_release++;
+		sip_far_end_send(&fe, reinvite_ok);
+		reinvite_oks++;
+	}
+	sip_far_end_run(&fe, marie->lc, 1500, NULL, 0, NULL);
+	acks_before_late_ok = fe.reinvite_acks;
+	if (late_ok_delay_ms > 0) {
+		sip_far_end_run(&fe, marie->lc, late_ok_delay_ms - 1500, NULL, 0, NULL);
+		ms_message("Far end sends a 200 OK for the re-INVITE that must not be ACKed anymore");
+		sip_far_end_send(&fe, reinvite_ok);
+		sip_far_end_run(&fe, marie->lc, 1500, NULL, 0, NULL);
+	}
+
+	ms_message(
+	    "Far end sent %d 200 OK for the re-INVITE (%d after the call was released), got %d well-formed ACK "
+	    "for them and %d malformed, %d ACK for the INVITE, %d other ACK, %d BYE (%d with a Reason), %d new INVITE",
+	    reinvite_oks, reinvite_oks_after_release, fe.reinvite_acks, fe.bad_reinvite_acks, fe.invite_acks, fe.other_acks,
+	    fe.byes, fe.byes_with_reason, fe.new_invites);
+	BC_ASSERT_GREATER(reinvite_oks_after_release, min_oks_after_release, int, "%d");
+	BC_ASSERT_EQUAL(acks_before_late_ok, reinvite_oks, int, "%d");
+	BC_ASSERT_EQUAL(fe.reinvite_acks, reinvite_oks, int, "%d");
+	BC_ASSERT_EQUAL(fe.bad_reinvite_acks, 0, int, "%d");
+	BC_ASSERT_EQUAL(fe.invite_acks, 1, int, "%d");
+	BC_ASSERT_EQUAL(fe.other_acks, 0, int, "%d");
+	BC_ASSERT_EQUAL(fe.byes, 1, int, "%d");
+	BC_ASSERT_EQUAL(fe.byes_with_reason, 0, int, "%d");
+	BC_ASSERT_EQUAL(fe.new_invites, 0, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallEnd, 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallReleased, 1, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallIncomingReceived, 0, int, "%d");
+	BC_ASSERT_EQUAL(linphone_core_get_calls_nb(marie->lc), 0, int, "%d");
+
+end:
+	if (fe.sock != (bctbx_socket_t)-1) close_socket(fe.sock);
+	if (socket_ai) bctbx_freeaddrinfo(socket_ai);
+	bctbx_free(fe.invite);
+	bctbx_free(fe.reinvite);
+	bctbx_free(fe.bye);
+	bctbx_free(fe.invite_ack_cseq);
+	bctbx_free(fe.reinvite_ack_cseq);
+	bctbx_free(fe.ack_request_line);
+	bctbx_free(callee_uri);
+	bctbx_free(sdp);
+	bctbx_free(invite_ok);
+	bctbx_free(reinvite_sdp);
+	bctbx_free(reinvite_ok);
+	if (callee_addr) linphone_address_unref(callee_addr);
+	linphone_core_manager_destroy(marie);
+}
+
+/* The far end answers the re-INVITE at once, and retransmits with the RFC 3261 back-off (T1 = 500 ms, T2 = 4 s). */
+static void reinvite_200ok_and_retransmissions_acked_after_hangup(void) {
+	const int retransmission_delays_ms[] = {500, 1000, 2000, 4000, 4000};
+	reinvite_200ok_acked_after_hangup_base(
+	    0, 0, retransmission_delays_ms, sizeof(retransmission_delays_ms) / sizeof(retransmission_delays_ms[0]), 3, 0);
+}
+
+/*
+ * The far end answers the re-INVITE 3 s after the BYE (as when the first BYE is lost and the far end answers before a
+ * retransmission of it arrives), with T1 = 100 ms (64*T1 = 6.4 s). Its last retransmission, 4.7 s after its first 200
+ * OK and 7.7 s after the BYE, is within 64*T1 of the first 200 OK but not of the BYE: the caller must ACK it. A 200 OK
+ * sent 7.4 s after the first one, past 64*T1, must not be ACKed.
+ */
+static void reinvite_200ok_sent_late_and_retransmissions_acked_after_hangup(void) {
+	const int retransmission_delays_ms[] = {100, 200, 400, 800, 1600, 1600};
+	reinvite_200ok_acked_after_hangup_base(100, 3000, retransmission_delays_ms,
+	                                       sizeof(retransmission_delays_ms) / sizeof(retransmission_delays_ms[0]), 2,
+	                                       2700);
 }
 
 static void call_logs_migrate(void) {
@@ -9583,6 +9893,10 @@ static test_t call2_tests[] = {
                 stale_200ok_for_first_invite_after_reinvite_and_hangup),
     TEST_NO_TAG("Late 200 OK for INVITE after early dialog deleted by final error",
                 late_200ok_for_invite_after_early_dialog_deleted_by_final_error),
+    TEST_NO_TAG("re-INVITE 200 OK and its retransmissions ACKed after hangup",
+                reinvite_200ok_and_retransmissions_acked_after_hangup),
+    TEST_NO_TAG("re-INVITE 200 OK sent late after hangup and its retransmissions ACKed",
+                reinvite_200ok_sent_late_and_retransmissions_acked_after_hangup),
     TEST_NO_TAG("Call log storage migration from rc to db", call_logs_migrate),
     TEST_NO_TAG("Call log storage in sqlite database", call_logs_sqlite_storage),
     TEST_NO_TAG("Call with custom RTP Modifier", call_with_custom_rtp_modifier),
