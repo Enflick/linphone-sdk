@@ -122,6 +122,8 @@ private:
 	std::unique_ptr<Packet> mCurPacket; /* The incomplete message (PartialHeader or Continuation), from its header. */
 	std::list<std::unique_ptr<Packet>> mTurnPackets;
 	size_t mRemainingBytes = 0; /*when in continuation state*/
+	size_t mCurPacketLength = 0; /* When in continuation state: the length to deliver, header + data without the
+	                                 ChannelData padding. */
 };
 
 // -------------------------------------------------------------------------------------------------------

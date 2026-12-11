@@ -1068,9 +1068,8 @@ static void length_field_split_across_reads(void) {
  * One header split across three reads, and a body split right after a split header (the context has a bound channel):
  * - a STUN header, then a ChannelData header, read as 1 byte, 2 bytes and the rest;
  * - a 600-byte STUN message read as 4 bytes, 8 bytes, the last 8 header bytes with 100 bytes of the body, and the rest;
- * - a ChannelData message with 600 bytes of data read as 1 byte, 2 bytes, the last header byte with 100 bytes of the
- *   data, and the rest. 600 is a multiple of 4: a ChannelData message whose body is split is delivered with its padding
- *   (the Continuation path, not changed by this fix).
+ * - a ChannelData message with 601 bytes of data (3 bytes of padding) read as 1 byte, 2 bytes, the last header byte
+ *   with 100 bytes of the data, and the rest.
  * The first piece of each split header ends a full read. Without the fix that read is over-read as in the cases above.
  */
 static void header_split_across_three_reads(void) {
@@ -1103,12 +1102,41 @@ static void header_split_across_three_reads(void) {
 		s.fillAndCut(kReadSize, 1);
 		s.cut(3);
 		s.cut(4 + 100);
-		s.addChannelData(600);
+		s.addChannelData(601);
 		s.addStun(28);
 		s.addChannelData(9);
 		s.addStun(44);
 		runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
 	}
+}
+
+/*
+ * A read ends inside the body of a ChannelData message whose data length is not a multiple of 4, so 1 to 3 bytes of
+ * padding follow its data on TCP (the context has a bound channel). The body is split inside the data (37 bytes of
+ * data, 3 bytes of padding), inside the padding (41 bytes, the read ends after 1 of its 3 padding bytes), between the
+ * data and the padding (38 bytes, 2) and across three reads (401 bytes, 3); STUN and ChannelData messages follow each
+ * one. Each must be delivered as 4 + data length bytes, without the padding, like a ChannelData message that is not
+ * split: with the padding, the 1 to 3 extra bytes stay at the end of the RTP or RTCP packet and fail its SRTP
+ * authentication. Without the fix every split message is delivered with its padding.
+ */
+static void channel_data_body_split_across_reads(void) {
+	SplitStream s;
+	s.addStun(28);
+	s.cut(4 + 10);
+	s.addChannelData(37);
+	s.addStun(28);
+	s.cut(4 + 41 + 1);
+	s.addChannelData(41);
+	s.addChannelData(5);
+	s.cut(4 + 38);
+	s.addChannelData(38);
+	s.addStun(44);
+	s.cut(4 + 100);
+	s.cut(4 + 300);
+	s.addChannelData(401);
+	s.addStun(44);
+	s.addChannelData(3);
+	runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
 }
 
 /*
@@ -1149,6 +1177,8 @@ static test_t tests[] = {
     TEST_NO_TAG("TCP TURN message split inside the length field", length_field_split_across_reads),
     TEST_NO_TAG("TCP TURN message header split across three reads", header_split_across_three_reads),
     TEST_NO_TAG("TCP TURN messages of one write larger than a read", many_messages_in_one_write),
+    TEST_NO_TAG("TCP TURN ChannelData body split across reads is delivered without padding",
+                channel_data_body_split_across_reads),
 };
 
 test_suite_t turn_tcp_test_suite = {

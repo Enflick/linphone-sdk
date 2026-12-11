@@ -121,6 +121,7 @@ void PacketReader::reset() {
 	}
 	mState = WaitingHeader;
 	mRemainingBytes = 0;
+	mCurPacketLength = 0;
 }
 
 int PacketReader::parseData(std::unique_ptr<Packet> rawPacket) {
@@ -194,6 +195,8 @@ int PacketReader::parsePacket(std::unique_ptr<Packet> packet) {
 		if (paddedLen > remainingSize) {
 			mState = Continuation;
 			mRemainingBytes = paddedLen - remainingSize;
+			// Deliver it without the ChannelData padding, as the paths below do
+			mCurPacketLength = headerSize + datalen;
 			packet->addReadOffset(header - packet->data());
 			mCurPacket = std::move(packet);
 			break;
@@ -228,6 +231,8 @@ int PacketReader::processContinuationPacket(std::unique_ptr<Packet> packet) {
 	mCurPacket->concat(packet, to_read);
 
 	if (mRemainingBytes == 0) {
+		// Get rid of the ChannelData padding (1 to 3 bytes) if any
+		mCurPacket->setLength(mCurPacketLength);
 		mTurnPackets.push_back(std::move(mCurPacket));
 		mCurPacket = nullptr;
 		mState = WaitingHeader;
