@@ -20,7 +20,7 @@
 
 # Build information
 
-version : 5.5.13-pre.36+f464f2cb4c
+version : 5.5.13-pre.42+bc2cc49272
 branch : main
 architecture : arm64 x86_64
 
@@ -93,8 +93,8 @@ Ensure it contains:
 - from terminal navigate to <build folder>/linphone-sdk-swift-ios
 - git init
 - git add .
-- git commit -a -m "Swift package 5.5.13-pre.36+f464f2cb4c"
-- git tag -a 5.5.13-pre.36+f464f2cb4c -m "linphone-sdk 5.5.13-pre.36+f464f2cb4c"
+- git commit -a -m "Swift package 5.5.13-pre.42+bc2cc49272"
+- git tag -a 5.5.13-pre.42+bc2cc49272 -m "linphone-sdk 5.5.13-pre.42+bc2cc49272"
 - Open your Xcode Project
 - Menu File -> Add Package Dependencies
 - On top right entry field enter file://<build folder>/linphone-sdk-swift-ios
