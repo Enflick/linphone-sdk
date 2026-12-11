@@ -386,8 +386,11 @@ static void telephone_event_zero_reaches_signal_callback(void) {
 	BC_ASSERT_EQUAL(rtp_session_send_dtmf(tx, '0', 160), 0, int, "%d");
 	BC_ASSERT_EQUAL(rtp_session_send_dtmf(tx, '#', 1600), 0, int, "%d");
 
-	/* Each recvm call parses at most one telephone-event packet; keep draining a little after '#' shows up
-	 * so that repeated end packets are seen too. Bounded to 400 * 5 ms = 2 s. */
+	/* Each digit's end is reported once. rtp_session_send_dtmf sends the end packet three times with the same
+	 * sequence number, so rtp_putq drops the two repeats as duplicates (and rtp_session_check_telephone_events
+	 * only reports an end when the stored event first turns E=1). Each recvm call parses at most one
+	 * telephone-event packet; keep draining a little after '#' shows up so that an extra callback would still be
+	 * caught. Bounded to 400 * 5 ms = 2 s. */
 	for (int i = 0, extra = 0; i < 400 && extra < 20; i++) {
 		mblk_t *m;
 		bctbx_sleep_ms(5);
@@ -415,14 +418,15 @@ static void telephone_event_zero_reaches_signal_callback(void) {
 	for (int j = 0; j < recorded; j++) {
 		if (tev_records[j].digit == 0) zero_calls++;
 		else if (tev_records[j].digit == 11) pound_calls++;
-		/* Whatever the number of calls per digit, each one must carry the user data in the third argument. */
+		/* Every call must carry the user data in the third argument. */
 		BC_ASSERT_PTR_EQUAL(tev_records[j].arg3, &marker);
 		BC_ASSERT_PTR_NULL(tev_records[j].arg4);
 	}
 	BC_ASSERT_GREATER(zero_calls, 1, int, "%d");
 	BC_ASSERT_GREATER(pound_calls, 1, int, "%d");
 	BC_ASSERT_EQUAL(zero_calls + pound_calls, recorded, int, "%d");
-	ortp_message("telephone-event callbacks: %d total, %d for '0', %d for '#'", tev_calls, zero_calls, pound_calls);
+	ortp_message("telephone-event callbacks: %d total, %d for '0', %d for '#'; %lu duplicate packets dropped",
+	             tev_calls, zero_calls, pound_calls, (unsigned long)rtp_session_get_stats(rx)->packet_dup_recv);
 
 	rtp_session_destroy(tx);
 	rtp_session_destroy(rx);
