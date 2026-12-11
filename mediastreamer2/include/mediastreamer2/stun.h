@@ -374,6 +374,11 @@ MS2_PUBLIC void ms_turn_tcp_client_connect(MSTurnTCPClient *turn_tcp_client);
 /* Closes the connection and joins the client's threads without freeing it: afterwards sendto fails and recvfrom
  * returns 0. Can be called more than once, and before ms_turn_tcp_client_destroy. */
 MS2_PUBLIC void ms_turn_tcp_client_stop(MSTurnTCPClient *turn_tcp_client);
+/* Atomic access to context->turn_tcp_client: ICE gathering replaces it while the RTP endpoint reads it on the ticker
+ * thread. The store has release and the load acquire semantics, so a reader that sees a new client also sees it fully
+ * built. */
+MS2_PUBLIC MSTurnTCPClient *ms_turn_context_get_turn_tcp_client(MSTurnContext *context);
+MS2_PUBLIC void ms_turn_context_set_turn_tcp_client(MSTurnContext *context, MSTurnTCPClient *turn_tcp_client);
 
 MS2_PUBLIC int ms_turn_tcp_client_recvfrom(
     MSTurnTCPClient *turn_tcp_client, mblk_t *msg, int flags, struct sockaddr *from, socklen_t *fromlen);

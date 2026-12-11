@@ -1338,6 +1338,23 @@ void ms_turn_context_set_server_addr(MSTurnContext *context, struct sockaddr *ad
 	}
 }
 
+MSTurnTCPClient *ms_turn_context_get_turn_tcp_client(MSTurnContext *context) {
+#ifdef _MSC_VER
+	return (MSTurnTCPClient *)InterlockedCompareExchangePointer((PVOID volatile *)&context->turn_tcp_client, NULL,
+	                                                            NULL);
+#else
+	return __atomic_load_n(&context->turn_tcp_client, __ATOMIC_ACQUIRE);
+#endif
+}
+
+void ms_turn_context_set_turn_tcp_client(MSTurnContext *context, MSTurnTCPClient *turn_tcp_client) {
+#ifdef _MSC_VER
+	InterlockedExchangePointer((PVOID volatile *)&context->turn_tcp_client, turn_tcp_client);
+#else
+	__atomic_store_n(&context->turn_tcp_client, turn_tcp_client, __ATOMIC_RELEASE);
+#endif
+}
+
 MSTurnContextState ms_turn_context_get_state(const MSTurnContext *context) {
 	return context->state;
 }
@@ -1487,8 +1504,8 @@ ms_turn_rtp_endpoint_recvfrom(RtpTransport *rtptp, mblk_t *msg, int flags, struc
 	int msgsize = 0;
 
 	if ((context != NULL) && (context->rtp_session != NULL)) {
-		/* Read once: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
-		MSTurnTCPClient *turn_tcp_client = context->turn_tcp_client;
+		/* Read once, atomically: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
+		MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(context);
 		// Check first if we received a message from turn tcp
 		if (context->transport != MS_TURN_CONTEXT_TRANSPORT_UDP && turn_tcp_client) {
 			msgsize = ms_turn_tcp_client_recvfrom(turn_tcp_client, msg, flags, from, fromlen);
@@ -1697,8 +1714,8 @@ ms_turn_rtp_endpoint_sendto(RtpTransport *rtptp, mblk_t *msg, int flags, const s
 			}
 		}
 
-		/* Read once: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
-		MSTurnTCPClient *turn_tcp_client = context->turn_tcp_client;
+		/* Read once, atomically: an ICE gathering on another thread may replace it (clear_turn_state() in ice.c). */
+		MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(context);
 		if (send_via_turn_tcp && turn_tcp_client) {
 			sub_ret = ms_turn_tcp_client_sendto(turn_tcp_client, msg, flags, to, tolen);
 		} else {

@@ -448,8 +448,12 @@ int TurnSocket::connect() {
 		return -1;
 	}
 
-	mSocket = ::socket(ai->ai_family, SOCK_STREAM, 0);
-	if (mSocket == -1) {
+	ortp_socket_t sock = ::socket(ai->ai_family, SOCK_STREAM, 0);
+	if (sock != INVALID_SOCKET) {
+		std::lock_guard<std::mutex> lk(mReceivingLock);
+		mSocket = sock;
+	}
+	if (sock == INVALID_SOCKET) {
 		ms_error("TurnSocket [%p]: could not create socket", this);
 		bctbx_freeaddrinfo(ai);
 		return -1;
@@ -569,16 +573,26 @@ void TurnSocket::close() {
 		mSsl.reset();
 	}
 
-	if (mSocket != INVALID_SOCKET) {
-		close_socket(mSocket);
-		mSocket = INVALID_SOCKET;
+	/* Under mReceivingLock: TurnClient::recvfrom() uses mSocket from another thread (getsockname()). */
+	{
+		std::lock_guard<std::mutex> lk(mReceivingLock);
+		if (mSocket != INVALID_SOCKET) {
+			close_socket(mSocket);
+			mSocket = INVALID_SOCKET;
+		}
 	}
 
 	mPacketReader.reset();
 }
 
-void TurnSocket::addToSendingQueue(std::unique_ptr<Packet> p) {
+bool TurnSocket::addToSendingQueue(std::unique_ptr<Packet> p) {
 	mSendingLock.lock();
+	/* stop() clears mRunning under mSendingLock and empties the queue under it after joining the send thread: a packet
+	 * is either queued before that (and dropped by stop()) or refused here, never left in a stopped queue. */
+	if (!mRunning) {
+		mSendingLock.unlock();
+		return false;
+	}
 	mSendingQueue.push(std::move(p));
 	if (mSendThreadSleeping) {
 		// Manual unlocking is done before notifying, to avoid waking up
@@ -586,9 +600,10 @@ void TurnSocket::addToSendingQueue(std::unique_ptr<Packet> p) {
 		// https://en.cppreference.com/w/cpp/thread/condition_variable
 		mSendingLock.unlock();
 		mQueueCond.signal();
-		return;
+		return true;
 	}
 	mSendingLock.unlock();
+	return true;
 }
 
 void TurnSocket::addToReceivingQueue(std::unique_ptr<Packet> p) {
@@ -606,17 +621,16 @@ void TurnSocket::start() {
 }
 
 void TurnSocket::stop() {
-	if (mRunning) {
-		mRunning = false;
-		/* make the recv thread exit from poll() */
-		mRecvControlSocket.notifyEvent();
-	}
-
+	bool wasRunning;
+	/* mRunning is cleared under mSendingLock, where addToSendingQueue() checks it: no packet is queued after this. */
 	mSendingLock.lock();
+	wasRunning = mRunning.exchange(false);
 	if (mSendThreadSleeping) {
 		mQueueCond.signal();
 	}
 	mSendingLock.unlock();
+	/* make the recv thread exit from poll() */
+	if (wasRunning) mRecvControlSocket.notifyEvent();
 
 	/* stop() may run several times (ms_turn_tcp_client_stop(), then ~TurnClient and ~TurnSocket), and the threads may
 	 * already have exited on their own (runRead() gave up or hit a read error): join() still returns at once then. */
@@ -915,12 +929,13 @@ int TurnClient::recvfrom(mblk_t *msg, BCTBX_UNUSED(int flags), struct sockaddr *
 
 	size_t bufsz = (size_t)(msg->b_datap->db_lim - msg->b_datap->db_base);
 
-	mTurnConnection->mReceivingLock.lock();
-	if (!mTurnConnection->mReceivingQueue.empty()) {
+	/* Held until the end: close() closes mSocket and stop() empties the queue under this lock, so mSocket can't be
+	 * closed (or its number reused) while getsockname() uses it below. Nothing is returned once stop() has begun. */
+	std::lock_guard<std::mutex> lk(mTurnConnection->mReceivingLock);
+	if (mTurnConnection->isRunning() && !mTurnConnection->mReceivingQueue.empty()) {
 		p = std::move(mTurnConnection->mReceivingQueue.front());
 		mTurnConnection->mReceivingQueue.pop();
 	}
-	mTurnConnection->mReceivingLock.unlock();
 
 	if (p != nullptr) {
 
@@ -943,8 +958,13 @@ int TurnClient::recvfrom(mblk_t *msg, BCTBX_UNUSED(int flags), struct sockaddr *
 		// Set the recv_addr
 		struct sockaddr_storage addr;
 		socklen_t addrlen = sizeof(addr);
-		getsockname(mTurnConnection->mSocket, (struct sockaddr *)&addr, &addrlen);
-		ortp_sockaddr_to_recvaddr((struct sockaddr *)&addr, &msg->recv_addr);
+		/* The socket may be closed between two connections: then leave recv_addr empty, never uninitialized. */
+		if (mTurnConnection->mSocket != INVALID_SOCKET &&
+		    getsockname(mTurnConnection->mSocket, (struct sockaddr *)&addr, &addrlen) == 0) {
+			ortp_sockaddr_to_recvaddr((struct sockaddr *)&addr, &msg->recv_addr);
+		} else {
+			memset(&msg->recv_addr, 0, sizeof(msg->recv_addr));
+		}
 
 		return (int)p->length();
 	}
@@ -961,7 +981,8 @@ int TurnClient::sendto(mblk_t *msg, BCTBX_UNUSED(int flags), const struct sockad
 
 	int length = (int)p->length();
 
-	mTurnConnection->addToSendingQueue(std::move(p));
+	/* isRunning() above is only a shortcut: stop() may begin right after it, and then the packet is refused. */
+	if (!mTurnConnection->addToSendingQueue(std::move(p))) return -1;
 
 	return length;
 }

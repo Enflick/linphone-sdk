@@ -503,6 +503,10 @@ static void orphaned_turn_client_stops_reconnecting(void) {
 	ms_usleep(1200000);
 
 	uint64_t teardown = bctbx_get_cur_time_ms();
+	/* The order liblinphone uses. ice_session_destroy() detaches the TURN endpoint from the RTP transport
+	 * (ice_check_list_deallocate_turn_candidate(): meta_rtp_transport_set_endpoint(rtptp, NULL)) before it frees the
+	 * TURN context, so rtp_session_destroy() no longer reaches the endpoint or the context. The other order would make
+	 * ice_session_destroy() use the freed RTP session. */
 	ice_session_destroy(ice);
 	uint64_t teardownEnd = bctbx_get_cur_time_ms();
 	if (firstEndpoint) firstEndpoint->t_destroy(firstEndpoint);
@@ -617,6 +621,129 @@ static void destroy_during_backoff_wait_is_prompt(void) {
 	server.stop();
 }
 
+namespace {
+
+/* A TURN server on 127.0.0.1 for one connection: it accepts it, then sends a 28-byte STUN message every 200 us and
+ * discards what the client sends, until stopped or the client closes. */
+class StreamingServer {
+public:
+	~StreamingServer() {
+		stop();
+	}
+	bool start() {
+		mFd = reservePort(&mPort);
+		if (mFd < 0 || listen(mFd, 4) != 0) return false;
+		mRunning = true;
+		mThread = std::thread(&StreamingServer::run, this);
+		return true;
+	}
+	void stop() {
+		if (mThread.joinable()) {
+			mRunning = false;
+			mThread.join();
+		}
+		if (mFd >= 0) {
+			close(mFd);
+			mFd = -1;
+		}
+	}
+	int port() const {
+		return mPort;
+	}
+
+private:
+	void run() {
+		struct pollfd pfd{};
+		pfd.fd = mFd;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, kReadTimeoutMs) != 1) return;
+		int conn = accept(mFd, NULL, NULL);
+		if (conn < 0) return;
+		uint8_t packet[kPacketSize];
+		makeAllocate(packet, 0x5A);
+		uint8_t sink[2048];
+		while (mRunning) {
+			ssize_t r = recv(conn, sink, sizeof(sink), MSG_DONTWAIT);
+			if (r == 0) break;
+			if (send(conn, packet, sizeof(packet), MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+			ms_usleep(200);
+		}
+		close(conn);
+	}
+
+	int mFd = -1;
+	int mPort = 0;
+	std::atomic<bool> mRunning{false};
+	std::thread mThread;
+};
+
+} // namespace
+
+/*
+ * A connected client is stopped (ms_turn_tcp_client_stop(), as clear_turn_state() does on ICE re-gathering) while
+ * another thread keeps calling sendto and recvfrom on it, like the RTP endpoint on the ticker thread, and the server
+ * keeps sending. recvfrom must not use the socket while stop() closes it, and once stop() has returned neither call
+ * may succeed (no packet queued into, or read from, a stopped client). The thread checks whether stop() had returned
+ * before each call. Run 20 times per case.
+ * The functional assertions pass without the fix too, unless a call loses the race exactly. The socket race itself is
+ * what ThreadSanitizer reports without the fix: TurnClient::recvfrom() reads mSocket for getsockname() after dropping
+ * mReceivingLock, while TurnSocket::close() closes and resets it.
+ */
+static void stop_while_rtp_thread_sends_and_receives(void) {
+	SigpipeIgnored sigpipe;
+	int totalReceived = 0;
+	int lateSends = 0, lateReceives = 0;
+	for (int i = 0; i < 20; i++) {
+		StreamingServer server;
+		if (!BC_ASSERT_TRUE(server.start())) return;
+		Client c;
+		clientCreate(c, server.port(), false);
+
+		std::atomic<bool> stopReturned{false}, done{false};
+		std::atomic<int> received{0}, sendsAfterStop{0}, receivesAfterStop{0};
+		std::thread rtp([&]() {
+			uint8_t packet[kPacketSize];
+			makeAllocate(packet, 0x3C);
+			while (!done) {
+				bool after = stopReturned;
+				if (clientSend(c, packet, sizeof(packet)) >= 0 && after) sendsAfterStop++;
+				mblk_t *m = allocb(1500, 0);
+				struct sockaddr_storage from;
+				socklen_t fromlen = sizeof(from);
+				after = stopReturned;
+				int r = ms_turn_tcp_client_recvfrom(c.client, m, 0, (struct sockaddr *)&from, &fromlen);
+				freemsg(m);
+				if (r > 0) {
+					received++;
+					if (after) receivesAfterStop++;
+				}
+			}
+		});
+
+		uint64_t deadline = bctbx_get_cur_time_ms() + kReadTimeoutMs;
+		while (received < 20 && bctbx_get_cur_time_ms() < deadline)
+			ms_usleep(1000);
+		BC_ASSERT_GREATER(received.load(), 19, int, "%d");
+		ms_turn_tcp_client_stop(c.client);
+		stopReturned = true;
+		ms_usleep(20000);
+		done = true;
+		rtp.join();
+
+		totalReceived += received;
+		lateSends += sendsAfterStop;
+		lateReceives += receivesAfterStop;
+		clientDestroy(c);
+		server.stop();
+	}
+	ms_message(
+	    "stop_while_rtp_thread_sends_and_receives: %d packets received, %d sends and %d receives succeeded after "
+	    "stop()",
+	    totalReceived, lateSends, lateReceives);
+	BC_ASSERT_EQUAL(lateSends, 0, int, "%d");
+	BC_ASSERT_EQUAL(lateReceives, 0, int, "%d");
+}
+
 static int tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -636,6 +763,7 @@ static test_t tests[] = {
     TEST_NO_TAG("Orphaned TURN client stops reconnecting", orphaned_turn_client_stops_reconnecting),
     TEST_NO_TAG("TURN reconnects back off and stop", turn_reconnects_back_off_and_stop),
     TEST_NO_TAG("Destroy during backoff wait returns promptly", destroy_during_backoff_wait_is_prompt),
+    TEST_NO_TAG("TURN client stopped while the RTP thread uses it", stop_while_rtp_thread_sends_and_receives),
 };
 
 test_suite_t turn_tcp_test_suite = {

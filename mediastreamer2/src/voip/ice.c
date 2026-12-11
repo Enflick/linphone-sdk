@@ -963,7 +963,8 @@ static void clear_turn_state(RtpTransport *rtptp, MSTurnContext *context) {
 		return;
 	}
 
-	if (context->turn_tcp_client) {
+	MSTurnTCPClient *retired = ms_turn_context_get_turn_tcp_client(context);
+	if (retired) {
 		// The previous TURN client is retired, not destroyed here.
 		//
 		// The RTP endpoint (ms_turn_rtp_endpoint_sendto/recvfrom) runs on another thread (the ticker) and may be
@@ -975,9 +976,8 @@ static void clear_turn_state(RtpTransport *rtptp, MSTurnContext *context) {
 		// handshake. So the client is stopped now (connection closed, threads joined: it never reconnects, its sendto
 		// fails and its recvfrom returns 0) and kept on the context's retired list until ms_turn_context_destroy(),
 		// which frees it along with the current one.
-		MSTurnTCPClient *retired = context->turn_tcp_client;
 		(void)rtptp;
-		context->turn_tcp_client = NULL;
+		ms_turn_context_set_turn_tcp_client(context, NULL);
 		ms_turn_tcp_client_stop(retired);
 		context->retired_turn_tcp_clients = bctbx_list_append(context->retired_turn_tcp_clients, retired);
 	}
@@ -1021,12 +1021,15 @@ static bool_t ice_check_list_gather_candidates(IceCheckList *cl, Session_Index *
 
 				// TN patch - we always use TCP when TURN is enabled
 				{
-					if (!cl->rtp_turn_context->turn_tcp_client) {
-						cl->rtp_turn_context->turn_tcp_client = ms_turn_tcp_client_new(
+					MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(cl->rtp_turn_context);
+					if (!turn_tcp_client) {
+						turn_tcp_client = ms_turn_tcp_client_new(
 						    cl->rtp_turn_context, cl->rtp_turn_context->transport == MS_TURN_CONTEXT_TRANSPORT_TLS,
 						    cl->rtp_turn_context->root_certificate);
+						/* Published with release semantics: the ticker may read it at once (RTP endpoint). */
+						ms_turn_context_set_turn_tcp_client(cl->rtp_turn_context, turn_tcp_client);
 					}
-					ms_turn_tcp_client_connect(cl->rtp_turn_context->turn_tcp_client);
+					ms_turn_tcp_client_connect(turn_tcp_client);
 				}
 			}
 			memset(source_addr_str, 0, sizeof(source_addr_str));
@@ -1067,12 +1070,15 @@ static bool_t ice_check_list_gather_candidates(IceCheckList *cl, Session_Index *
 
 				// TN patch - we always use TCP when TURN is enabled
 				{
-					if (!cl->rtcp_turn_context->turn_tcp_client) {
-						cl->rtcp_turn_context->turn_tcp_client = ms_turn_tcp_client_new(
+					MSTurnTCPClient *turn_tcp_client = ms_turn_context_get_turn_tcp_client(cl->rtcp_turn_context);
+					if (!turn_tcp_client) {
+						turn_tcp_client = ms_turn_tcp_client_new(
 						    cl->rtcp_turn_context, cl->rtcp_turn_context->transport == MS_TURN_CONTEXT_TRANSPORT_TLS,
 						    cl->rtcp_turn_context->root_certificate);
+						/* Published with release semantics: the ticker may read it at once (RTP endpoint). */
+						ms_turn_context_set_turn_tcp_client(cl->rtcp_turn_context, turn_tcp_client);
 					}
-					ms_turn_tcp_client_connect(cl->rtcp_turn_context->turn_tcp_client);
+					ms_turn_tcp_client_connect(turn_tcp_client);
 				}
 			}
 			memset(source_addr_str, 0, sizeof(source_addr_str));

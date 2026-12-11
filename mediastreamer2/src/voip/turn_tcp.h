@@ -213,7 +213,8 @@ public:
 
 	int send(std::unique_ptr<Packet> p);
 
-	void addToSendingQueue(std::unique_ptr<Packet> p);
+	/* Returns false, without queuing, once stop() has begun or the connection was given up. */
+	bool addToSendingQueue(std::unique_ptr<Packet> p);
 	void addToReceivingQueue(std::unique_ptr<Packet> p);
 
 	int getPort() const {
@@ -252,6 +253,8 @@ private:
 
 	std::thread mSendingThread;
 	std::thread mReceivingThread;
+	/* Written by the receive thread (connect()/close()) and by stop() after the join, always under mReceivingLock;
+	 * TurnClient::recvfrom() (another thread) reads it under the same lock. */
 	ortp_socket_t mSocket = INVALID_SOCKET;
 
 	std::mutex mSslLock;
