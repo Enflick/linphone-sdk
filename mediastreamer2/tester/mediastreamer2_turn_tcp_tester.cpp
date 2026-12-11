@@ -27,8 +27,10 @@
  * the same socket to let the client connect.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -36,6 +38,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -117,7 +120,7 @@ struct Client {
 	struct sockaddr_in serverAddr{};
 };
 
-void clientCreate(Client &c, int port, bool useSsl) {
+void clientCreate(Client &c, int port, bool useSsl, MSTurnContextState state = MS_TURN_CONTEXT_STATE_IDLE) {
 	c.session = rtp_session_new(RTP_SESSION_SENDRECV);
 	c.context = ms_turn_context_new(MS_TURN_CONTEXT_TYPE_RTP, c.session);
 	ms_turn_context_set_cn(c.context, "localhost");
@@ -125,6 +128,8 @@ void clientCreate(Client &c, int port, bool useSsl) {
 	c.serverAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	c.serverAddr.sin_port = htons((uint16_t)port);
 	ms_turn_context_set_server_addr(c.context, (struct sockaddr *)&c.serverAddr, sizeof(c.serverAddr));
+	/* Before the client starts its reader thread, which reads the state to parse ChannelData messages. */
+	if (state != MS_TURN_CONTEXT_STATE_IDLE) ms_turn_context_set_state(c.context, state);
 	/* NULL root certificate path: the TLS client does not verify the server certificate. */
 	c.client = ms_turn_tcp_client_new(c.context, useSsl, NULL);
 	ms_turn_tcp_client_connect(c.client);
@@ -625,9 +630,8 @@ namespace {
 
 /* A TURN server on 127.0.0.1 for one connection: it accepts it, then sends a 60-byte STUN message every 200 us and
  * discards what the client sends, until stopped or the client closes.
- * 60 bytes because it divides the client's 1500-byte read size: a read then always ends between two messages. The
- * client's PacketReader over-reads its buffer when a read ends inside a STUN header (less than 20 bytes left), a
- * separate bug this test must not depend on. */
+ * 60 bytes because it divides the client's 1500-byte read size: a read then always ends between two messages, so this
+ * test does not depend on how the client parses a message split across reads (tested by the split cases below). */
 class StreamingServer {
 public:
 	~StreamingServer() {
@@ -771,6 +775,383 @@ static void stop_while_rtp_thread_sends_and_receives(void) {
 	BC_ASSERT_EQUAL(lateReceives, 0, int, "%d");
 }
 
+namespace {
+
+/* Same value as MTU_MAX in turn_tcp.cpp: the client reads at most this many bytes at once, into a buffer this size. */
+constexpr size_t kReadSize = 1500;
+/* Large enough for every message of these tests: ms_turn_tcp_client_recvfrom() truncates to the buffer size. */
+constexpr size_t kRecvBufferSize = 4096;
+/* Sleep after sending a piece that completes no message, so that the client reads it alone (see runSplitStream()). */
+constexpr int kPieceReadDelayMs = 200;
+/* How long to wait for packets that must not come. */
+constexpr int kNoMorePacketsMs = 300;
+
+/* A message as the TURN server sends it, and the length of what the client must deliver for it (the first bytes). */
+struct TurnMessage {
+	std::vector<uint8_t> wire;
+	size_t deliveredLength;
+};
+
+/* A STUN Binding success response of size bytes (a multiple of 4, at least 20), a SOFTWARE attribute filling what
+ * follows the header. Its first byte, 0x01, does not have the 0x40 bit: the client parses it as STUN in any state. The
+ * tag fills the end of the transaction id and the attribute, so that two messages can be told apart. */
+TurnMessage makeStun(size_t size, uint8_t tag) {
+	TurnMessage m;
+	m.wire.assign(size, tag);
+	const uint8_t header[] = {0x01, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 'C', 'A', 'L', 'L', '1', '9', '7', '7'};
+	memcpy(m.wire.data(), header, sizeof(header));
+	m.wire[2] = (uint8_t)((size - 20) >> 8);
+	m.wire[3] = (uint8_t)(size - 20);
+	if (size >= 24) {
+		m.wire[20] = 0x80;
+		m.wire[21] = 0x22;
+		m.wire[22] = (uint8_t)((size - 24) >> 8);
+		m.wire[23] = (uint8_t)(size - 24);
+	}
+	m.deliveredLength = size;
+	return m;
+}
+
+/* A ChannelData message on channel 0x4000 with datalen bytes of data. Over TCP it is padded to a multiple of 4 bytes
+ * and its length field does not count the padding: the client must deliver the 4 + datalen bytes, without the padding.
+ * Its first byte has the 0x40 bit: the client parses it as ChannelData once the context binds a channel or later. */
+TurnMessage makeChannelData(size_t datalen, uint8_t tag) {
+	TurnMessage m;
+	m.deliveredLength = 4 + datalen;
+	m.wire.assign((m.deliveredLength + 3) & ~(size_t)3, 0);
+	m.wire[0] = 0x40;
+	m.wire[1] = 0x00;
+	m.wire[2] = (uint8_t)(datalen >> 8);
+	m.wire[3] = (uint8_t)datalen;
+	for (size_t i = 0; i < datalen; i++)
+		m.wire[4 + i] = (uint8_t)(tag + i);
+	return m;
+}
+
+/* The byte stream a test TURN server sends: messages back to back, cut into pieces that are sent one at a time. */
+class SplitStream {
+public:
+	void addStun(size_t size) {
+		add(makeStun(size, mNextTag++));
+	}
+	void addChannelData(size_t datalen) {
+		add(makeChannelData(datalen, mNextTag++));
+	}
+	/* Adds STUN messages of bytes bytes in total (a multiple of 4, 0 or at least 20). */
+	void addFiller(size_t bytes) {
+		BC_ASSERT_TRUE(bytes % 4 == 0 && (bytes == 0 || bytes >= 20) && bytes < 65536);
+		if (bytes % 4 != 0 || bytes >= 65536) return;
+		while (bytes >= 20) {
+			size_t size = bytes > 520 ? 500 : bytes;
+			addStun(size);
+			bytes -= size;
+		}
+	}
+	/* Ends the current piece k bytes into the message added next (k = 0: between the last message and the next). */
+	void cut(size_t k) {
+		mCuts.push_back(mBytes.size() + k);
+	}
+	/* Adds STUN messages so that the current piece, ended k bytes into the message added next, is pieceSize bytes. */
+	void fillAndCut(size_t pieceSize, size_t k) {
+		size_t start = mCuts.empty() ? 0 : mCuts.back();
+		addFiller(start + pieceSize - k - mBytes.size());
+		cut(k);
+	}
+
+	const std::vector<TurnMessage> &messages() const {
+		return mMessages;
+	}
+	const std::vector<uint8_t> &bytes() const {
+		return mBytes;
+	}
+	/* The pieces' end offsets in the stream; the last piece ends at the end of the stream. */
+	std::vector<size_t> pieceEnds() const {
+		std::vector<size_t> ends = mCuts;
+		ends.push_back(mBytes.size());
+		return ends;
+	}
+	/* Number of messages complete in the first end bytes of the stream (padding included). */
+	size_t completeMessages(size_t end) const {
+		size_t n = 0;
+		while (n < mEnds.size() && mEnds[n] <= end)
+			n++;
+		return n;
+	}
+
+private:
+	void add(TurnMessage m) {
+		mBytes.insert(mBytes.end(), m.wire.begin(), m.wire.end());
+		mEnds.push_back(mBytes.size());
+		mMessages.push_back(std::move(m));
+	}
+
+	std::vector<TurnMessage> mMessages;
+	std::vector<uint8_t> mBytes;
+	std::vector<size_t> mEnds;
+	std::vector<size_t> mCuts;
+	uint8_t mNextTag = 1;
+};
+
+/* Receives packets from the client until count packets have been received in total or the timeout expires. */
+void receivePackets(Client &c, std::vector<std::vector<uint8_t>> &received, size_t count, int timeoutMs) {
+	uint64_t deadline = bctbx_get_cur_time_ms() + (uint64_t)timeoutMs;
+	while (received.size() < count && bctbx_get_cur_time_ms() < deadline) {
+		mblk_t *m = allocb(kRecvBufferSize, 0);
+		struct sockaddr_storage from;
+		socklen_t fromlen = sizeof(from);
+		int r = ms_turn_tcp_client_recvfrom(c.client, m, 0, (struct sockaddr *)&from, &fromlen);
+		if (r > 0) received.emplace_back(m->b_rptr, m->b_rptr + r);
+		freemsg(m);
+		if (r <= 0) ms_usleep(1000);
+	}
+}
+
+bool sendAll(int fd, const uint8_t *data, size_t len) {
+	while (len > 0) {
+		ssize_t s = send(fd, data, len, 0);
+		if (s <= 0) return false;
+		data += s;
+		len -= (size_t)s;
+	}
+	return true;
+}
+
+/*
+ * Plays the TURN server for a new client whose context is in the given state: sends the stream on one connection, one
+ * piece at a time, and checks that the client delivers every message intact (bytes and length), in order, and nothing
+ * else.
+ * Each piece is sent with one send() on a TCP_NODELAY socket, so on loopback it reaches the client in one segment, and
+ * the client reads it with one read (of at most kReadSize bytes) once it has read everything before it. When a piece
+ * completes messages, the test waits until the client delivers them: the client has then read and parsed the read that
+ * held the end of the piece, so the next piece starts a new read. A piece that completes no message (the middle of a
+ * message split across 3 reads or more) is followed by a kPieceReadDelayMs sleep instead: the client's reader thread
+ * waits in poll() on the socket and reads the piece within a few ms of its arrival, so 200 ms leaves a wide margin even
+ * on a loaded machine under sanitizers.
+ */
+void runSplitStream(const SplitStream &s, MSTurnContextState state) {
+	int port = 0;
+	int listenFd = reservePort(&port);
+	if (!BC_ASSERT_TRUE(listenFd >= 0)) return;
+	if (!BC_ASSERT_TRUE(listen(listenFd, 4) == 0)) {
+		close(listenFd);
+		return;
+	}
+	Client c;
+	clientCreate(c, port, false, state);
+	struct pollfd pfd{};
+	pfd.fd = listenFd;
+	pfd.events = POLLIN;
+	int conn = poll(&pfd, 1, kReadTimeoutMs) == 1 ? accept(listenFd, NULL, NULL) : -1;
+	BC_ASSERT_GREATER(conn, 0, int, "%d");
+
+	const std::vector<TurnMessage> &messages = s.messages();
+	std::vector<std::vector<uint8_t>> received;
+	if (conn >= 0) {
+		int one = 1;
+		BC_ASSERT_EQUAL(setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)), 0, int, "%d");
+		size_t start = 0;
+		for (size_t end : s.pieceEnds()) {
+			if (!BC_ASSERT_TRUE(end > start && sendAll(conn, s.bytes().data() + start, end - start))) break;
+			size_t complete = s.completeMessages(end);
+			if (complete > s.completeMessages(start)) receivePackets(c, received, complete, kReadTimeoutMs);
+			else ms_usleep(kPieceReadDelayMs * 1000);
+			start = end;
+		}
+		/* Then anything that should not be there. */
+		receivePackets(c, received, SIZE_MAX, kNoMorePacketsMs);
+	}
+
+	BC_ASSERT_EQUAL((int)received.size(), (int)messages.size(), int, "%d");
+	int bad = 0;
+	for (size_t i = 0; i < std::min(received.size(), messages.size()); i++) {
+		const TurnMessage &m = messages[i];
+		if (received[i].size() != m.deliveredLength ||
+		    memcmp(received[i].data(), m.wire.data(), m.deliveredLength) != 0) {
+			if (bad == 0)
+				ms_error("runSplitStream: message %zu of %zu: received %zu bytes, expected %zu", i, messages.size(),
+				         received[i].size(), m.deliveredLength);
+			bad++;
+		}
+	}
+	BC_ASSERT_EQUAL(bad, 0, int, "%d");
+
+	clientDestroy(c);
+	if (conn >= 0) close(conn);
+	close(listenFd);
+}
+
+/* Starts the stream so that the next piece can end 1 to 3 bytes into a header at the end of a full read: messages are a
+ * multiple of 4 bytes on the wire, so a read that starts between two messages cannot. A 28-byte STUN message and the
+ * beginning of a 200-byte one are sent first, the piece ending k bytes past the 4-byte alignment; the next read
+ * completes the 200-byte message (a body split, Continuation), and the client parses the rest of that read on. */
+void startOffAlignment(SplitStream &s, size_t k) {
+	s.addStun(28);
+	s.cut(20 + 8 + k);
+	s.addStun(200);
+}
+
+} // namespace
+
+/*
+ * A read ends inside a STUN header: the first piece is a full read (1500 bytes) that ends k bytes into the 20-byte
+ * header of a STUN message, for k = 4, 8, 12 and 16, and six messages follow it in the next read.
+ * Without the fix the parser reads the length and steps over the whole header anyway: it passes the end of the read,
+ * the size left wraps around, and it copies 20 + length bytes from the header, past the end of the 1500-byte read
+ * buffer (an ASan heap-buffer-overflow), and delivers them as a message. The rest of the header, in the next read, is
+ * then parsed as a new header, so the messages after it are lost or garbled.
+ */
+static void stun_header_split_across_reads(void) {
+	for (size_t k = 4; k < 20; k += 4) {
+		SplitStream s;
+		s.fillAndCut(kReadSize, k);
+		s.addStun(28);
+		s.addStun(60);
+		s.addStun(20);
+		s.addStun(100);
+		s.addStun(28);
+		s.addStun(44);
+		s.addStun(28);
+		runSplitStream(s, MS_TURN_CONTEXT_STATE_IDLE);
+	}
+}
+
+/*
+ * A read ends inside a ChannelData header: the context has a bound channel and the stream mixes ChannelData messages,
+ * with and without padding, and STUN messages. A full read ends after the channel number of a ChannelData message
+ * (2 bytes of its 4-byte header) whose data length, 37, is not a multiple of 4; ChannelData and STUN messages follow.
+ * Without the fix the parser reads the length field past the end of the 1500-byte read buffer (an ASan
+ * heap-buffer-overflow), then copies 4 + that length bytes from there; the stream is misaligned from then on.
+ */
+static void channel_data_header_split_across_reads(void) {
+	SplitStream s;
+	startOffAlignment(s, 2);
+	s.addChannelData(161);
+	s.addStun(60);
+	s.addChannelData(3);
+	s.addChannelData(100);
+	s.fillAndCut(kReadSize, 2);
+	s.addChannelData(37);
+	s.addStun(28);
+	s.addChannelData(1);
+	s.addChannelData(0);
+	s.addStun(44);
+	s.addChannelData(250);
+	s.addChannelData(6);
+	runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+}
+
+/*
+ * A read ends inside the 4-byte prefix of a header that holds the length field: 1, 2 or 3 bytes of a STUN header, then
+ * of a ChannelData header, are left at the end of a full read (the context has a bound channel; the STUN message's
+ * first byte has no 0x40 bit, so it is still parsed as STUN). Without the fix the parser reads the length field partly
+ * or wholly past the end of the 1500-byte read buffer (an ASan heap-buffer-overflow).
+ */
+static void length_field_split_across_reads(void) {
+	for (size_t k = 1; k < 4; k++) {
+		for (bool channelData : {false, true}) {
+			SplitStream s;
+			startOffAlignment(s, k);
+			s.addChannelData(10);
+			s.fillAndCut(kReadSize, k);
+			if (channelData) s.addChannelData(45);
+			else s.addStun(48);
+			s.addChannelData(7);
+			s.addStun(28);
+			s.addChannelData(64);
+			s.addStun(32);
+			runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+		}
+	}
+}
+
+/*
+ * One header split across three reads, and a body split right after a split header (the context has a bound channel):
+ * - a STUN header, then a ChannelData header, read as 1 byte, 2 bytes and the rest;
+ * - a 600-byte STUN message read as 4 bytes, 8 bytes, the last 8 header bytes with 100 bytes of the body, and the rest;
+ * - a ChannelData message with 601 bytes of data (3 bytes of padding) read as 1 byte, 2 bytes, the last header byte
+ *   with 100 bytes of the data, and the rest.
+ * The first piece of each split header ends a full read. Without the fix that read is over-read as in the cases above.
+ */
+static void header_split_across_three_reads(void) {
+	for (bool channelData : {false, true}) {
+		SplitStream s;
+		startOffAlignment(s, 1);
+		s.fillAndCut(kReadSize, 1);
+		s.cut(3);
+		if (channelData) s.addChannelData(45);
+		else s.addStun(48);
+		s.addStun(28);
+		s.addChannelData(5);
+		s.addStun(60);
+		runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+	}
+	{
+		SplitStream s;
+		s.fillAndCut(kReadSize, 4);
+		s.cut(12);
+		s.cut(20 + 100);
+		s.addStun(600);
+		s.addStun(28);
+		s.addChannelData(9);
+		s.addStun(44);
+		runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+	}
+	{
+		SplitStream s;
+		startOffAlignment(s, 1);
+		s.fillAndCut(kReadSize, 1);
+		s.cut(3);
+		s.cut(4 + 100);
+		s.addChannelData(601);
+		s.addStun(28);
+		s.addChannelData(9);
+		s.addStun(44);
+		runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+	}
+}
+
+/*
+ * A read ends inside the body of a ChannelData message whose data length is not a multiple of 4, so 1 to 3 bytes of
+ * padding follow its data on TCP (the context has a bound channel). The body is split inside the data (37 bytes of
+ * data, 3 bytes of padding), inside the padding (41 bytes, the read ends after 1 of its 3 padding bytes), between the
+ * data and the padding (38 bytes, 2) and across three reads (401 bytes, 3); STUN and ChannelData messages follow each
+ * one. Each must be delivered as 4 + data length bytes, without the padding, like a ChannelData message that is not
+ * split: with the padding, the 1 to 3 extra bytes stay at the end of the RTP or RTCP packet and fail its SRTP
+ * authentication. Without the fix every split message is delivered with its padding.
+ */
+static void channel_data_body_split_across_reads(void) {
+	SplitStream s;
+	s.addStun(28);
+	s.cut(4 + 10);
+	s.addChannelData(37);
+	s.addStun(28);
+	s.cut(4 + 41 + 1);
+	s.addChannelData(41);
+	s.addChannelData(5);
+	s.cut(4 + 38);
+	s.addChannelData(38);
+	s.addStun(44);
+	s.cut(4 + 100);
+	s.cut(4 + 300);
+	s.addChannelData(401);
+	s.addStun(44);
+	s.addChannelData(3);
+	runSplitStream(s, MS_TURN_CONTEXT_STATE_CHANNEL_BOUND);
+}
+
+/*
+ * The reproduction of the bug report: 54 back-to-back 28-byte STUN messages in one write (1512 bytes, one loopback
+ * segment). The client's first read takes 1500 bytes, 53 messages and 16 bytes of the 54th message's header, and the
+ * second one the last 12 bytes. Without the fix the first read is over-read (an ASan heap-buffer-overflow) and the 54th
+ * message is not delivered intact.
+ */
+static void many_messages_in_one_write(void) {
+	SplitStream s;
+	for (int i = 0; i < 54; i++)
+		s.addStun(28);
+	runSplitStream(s, MS_TURN_CONTEXT_STATE_IDLE);
+}
+
 static int tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -791,6 +1172,13 @@ static test_t tests[] = {
     TEST_NO_TAG("TURN reconnects back off and stop", turn_reconnects_back_off_and_stop),
     TEST_NO_TAG("Destroy during backoff wait returns promptly", destroy_during_backoff_wait_is_prompt),
     TEST_NO_TAG("TURN client stopped while the RTP thread uses it", stop_while_rtp_thread_sends_and_receives),
+    TEST_NO_TAG("TCP TURN message split inside a STUN header", stun_header_split_across_reads),
+    TEST_NO_TAG("TCP TURN message split inside a ChannelData header", channel_data_header_split_across_reads),
+    TEST_NO_TAG("TCP TURN message split inside the length field", length_field_split_across_reads),
+    TEST_NO_TAG("TCP TURN message header split across three reads", header_split_across_three_reads),
+    TEST_NO_TAG("TCP TURN messages of one write larger than a read", many_messages_in_one_write),
+    TEST_NO_TAG("TCP TURN ChannelData body split across reads is delivered without padding",
+                channel_data_body_split_across_reads),
 };
 
 test_suite_t turn_tcp_test_suite = {

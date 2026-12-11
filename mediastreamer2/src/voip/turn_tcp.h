@@ -111,16 +111,19 @@ public:
 	std::unique_ptr<Packet> getTurnPacket();
 
 private:
-	enum State { WaitingHeader, Continuation } mState;
+	/* PartialHeader: a read ended inside a message header, Continuation: a read ended inside a message body. */
+	enum State { WaitingHeader, PartialHeader, Continuation } mState;
 
 	int parsePacket(std::unique_ptr<Packet> packet);
 	int processContinuationPacket(std::unique_ptr<Packet> packet);
 
 	MSTurnContext *mContext;
 
-	std::unique_ptr<Packet> mCurPacket;
+	std::unique_ptr<Packet> mCurPacket; /* The incomplete message (PartialHeader or Continuation), from its header. */
 	std::list<std::unique_ptr<Packet>> mTurnPackets;
 	size_t mRemainingBytes = 0; /*when in continuation state*/
+	size_t mCurPacketLength = 0; /* When in continuation state: the length to deliver, header + data without the
+	                                 ChannelData padding. */
 };
 
 // -------------------------------------------------------------------------------------------------------
