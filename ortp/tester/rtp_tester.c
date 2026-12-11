@@ -18,8 +18,11 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <bctoolbox/defs.h>
+
 #include "ortp_tester.h"
 #include <ortp/ortp.h>
+#include <ortp/telephonyevents.h>
 
 static int tester_before_all(void) {
 	ortp_init();
@@ -320,8 +323,121 @@ static void change_remote_address(void) {
 	rtp_session_destroy(flore);
 }
 
-static test_t tests[] = {TEST_NO_TAG("Send packets through a transfer session", send_packets_through_tranfer_session),
-                         TEST_NO_TAG("Change remote address", change_remote_address)};
+#define TEV_RECORD_MAX 16
+
+typedef struct {
+	uintptr_t digit;
+	void *arg3;
+	void *arg4;
+} tev_record_t;
+
+static tev_record_t tev_records[TEV_RECORD_MAX];
+static int tev_calls = 0;
+
+/* Must not dereference arg3: if the signal table puts the arguments in the wrong slots, it is NULL. */
+static void on_telephone_event_record(BCTBX_UNUSED(RtpSession *session), void *arg2, void *arg3, void *arg4) {
+	ortp_message("telephone-event callback #%d: digit=%lu arg3=%p arg4=%p", tev_calls, (unsigned long)(uintptr_t)arg2,
+	             arg3, arg4);
+	if (tev_calls < TEV_RECORD_MAX) {
+		tev_records[tev_calls].digit = (uintptr_t)arg2;
+		tev_records[tev_calls].arg3 = arg3;
+		tev_records[tev_calls].arg4 = arg4;
+	}
+	tev_calls++;
+}
+
+static void telephone_event_zero_reaches_signal_callback(void) {
+	RtpProfile *tx_profile = rtp_profile_new("tx");
+	RtpProfile *rx_profile = rtp_profile_new("rx");
+	RtpSession *tx;
+	RtpSession *rx;
+	int marker = 0;
+	int rtp_port, rtcp_port;
+	int zero_calls = 0, pound_calls = 0;
+	uint32_t user_ts = 0;
+	int recorded;
+
+	memset(tev_records, 0, sizeof(tev_records));
+	tev_calls = 0;
+
+	rtp_profile_set_payload(tx_profile, 0, &payload_type_pcmu8000);
+	rtp_profile_set_payload(tx_profile, 101, &payload_type_telephone_event);
+	rtp_profile_set_payload(rx_profile, 0, &payload_type_pcmu8000);
+	rtp_profile_set_payload(rx_profile, 101, &payload_type_telephone_event);
+
+	rx = rtp_session_new(RTP_SESSION_SENDRECV);
+	rtp_session_set_profile(rx, rx_profile);
+	rtp_session_set_local_addr(rx, "127.0.0.1", -1, -1);
+	rtp_session_set_payload_type(rx, 0);
+	rtp_session_enable_jitter_buffer(rx, FALSE);
+	BC_ASSERT_EQUAL(rtp_session_signal_connect(rx, "telephone-event", (RtpCallback)on_telephone_event_record, &marker),
+	                0, int, "%d");
+
+	tx = rtp_session_new(RTP_SESSION_SENDRECV);
+	rtp_session_set_profile(tx, tx_profile);
+	rtp_session_set_local_addr(tx, "127.0.0.1", -1, -1);
+	rtp_session_set_payload_type(tx, 0);
+
+	rtp_port = rtp_session_get_local_port(rx);
+	rtcp_port = rtp_session_get_local_rtcp_port(rx);
+	rtp_session_set_remote_addr_full(tx, "127.0.0.1", rtp_port, "127.0.0.1", rtcp_port);
+
+	/* RFC 4733 event 0 is the digit '0', event 11 is '#'. */
+	BC_ASSERT_EQUAL(rtp_session_send_dtmf(tx, '0', 160), 0, int, "%d");
+	BC_ASSERT_EQUAL(rtp_session_send_dtmf(tx, '#', 1600), 0, int, "%d");
+
+	/* Each digit's end is reported once. rtp_session_send_dtmf sends the end packet three times with the same
+	 * sequence number, so rtp_putq drops the two repeats as duplicates (and rtp_session_check_telephone_events
+	 * only reports an end when the stored event first turns E=1). Each recvm call parses at most one
+	 * telephone-event packet; keep draining a little after '#' shows up so that an extra callback would still be
+	 * caught. Bounded to 400 * 5 ms = 2 s. */
+	for (int i = 0, extra = 0; i < 400 && extra < 20; i++) {
+		mblk_t *m;
+		bctbx_sleep_ms(5);
+		user_ts += 160; /* a new timestamp on each call, otherwise recvm does not read the socket */
+		m = rtp_session_recvm_with_ts(rx, user_ts);
+		if (m) freemsg(m);
+		if (pound_calls > 0) extra++;
+		recorded = MIN(tev_calls, TEV_RECORD_MAX);
+		pound_calls = 0;
+		for (int j = 0; j < recorded; j++) {
+			if (tev_records[j].digit == 11) pound_calls++;
+		}
+	}
+
+	recorded = MIN(tev_calls, TEV_RECORD_MAX);
+	BC_ASSERT_GREATER(tev_calls, 1, int, "%d");
+	BC_ASSERT_LOWER(tev_calls, TEV_RECORD_MAX, int, "%d");
+	if (recorded > 0) {
+		/* The first event received is the '0'. */
+		BC_ASSERT_EQUAL((unsigned long)tev_records[0].digit, 0UL, unsigned long, "%lu");
+		BC_ASSERT_PTR_EQUAL(tev_records[0].arg3, &marker);
+		BC_ASSERT_PTR_NULL(tev_records[0].arg4);
+	}
+	zero_calls = pound_calls = 0;
+	for (int j = 0; j < recorded; j++) {
+		if (tev_records[j].digit == 0) zero_calls++;
+		else if (tev_records[j].digit == 11) pound_calls++;
+		/* Every call must carry the user data in the third argument. */
+		BC_ASSERT_PTR_EQUAL(tev_records[j].arg3, &marker);
+		BC_ASSERT_PTR_NULL(tev_records[j].arg4);
+	}
+	BC_ASSERT_GREATER(zero_calls, 1, int, "%d");
+	BC_ASSERT_GREATER(pound_calls, 1, int, "%d");
+	BC_ASSERT_EQUAL(zero_calls + pound_calls, recorded, int, "%d");
+	ortp_message("telephone-event callbacks: %d total, %d for '0', %d for '#'; %lu duplicate packets dropped",
+	             tev_calls, zero_calls, pound_calls, (unsigned long)rtp_session_get_stats(rx)->packet_dup_recv);
+
+	rtp_session_destroy(tx);
+	rtp_session_destroy(rx);
+	rtp_profile_destroy(tx_profile);
+	rtp_profile_destroy(rx_profile);
+}
+
+static test_t tests[] = {
+    TEST_NO_TAG("Send packets through a transfer session", send_packets_through_tranfer_session),
+    TEST_NO_TAG("Change remote address", change_remote_address),
+    TEST_NO_TAG("Telephone event 0 reaches the signal callback", telephone_event_zero_reaches_signal_callback)};
 
 test_suite_t rtp_test_suite = {
     "Rtp",                            // Name of test suite

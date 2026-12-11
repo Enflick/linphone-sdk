@@ -68,7 +68,19 @@ void rtp_signal_table_emit(RtpSignalTable *table) {
 }
 
 void rtp_signal_table_emit2(RtpSignalTable *table, void *arg) {
-	rtp_signal_table_emit3(table, arg, NULL);
+	/* Do not route through emit3: a NULL arg is a valid value here. notify_tev passes
+	 * ORTP_INT_TO_POINTER(event code), so event code 0 (the digit '0') arrives as a null pointer,
+	 * and emit3 would then move user_data into the argument slot.
+	 * count is read without the lock, so a callback added at an earlier slot during the loop could keep
+	 * c below count after the last entry: i is bounded by the table size too. */
+	for (int i = 0, c = 0; i < RTP_CALLBACK_TABLE_MAX_ENTRIES && c < table->count; i++) {
+		bctbx_mutex_lock(&table->callback_mutex);
+		if (table->callback[i].cb != NULL) {
+			c++;
+			table->callback[i].cb(table->session, arg, table->callback[i].user_data, NULL);
+		}
+		bctbx_mutex_unlock(&table->callback_mutex);
+	}
 }
 
 void rtp_signal_table_emit3(RtpSignalTable *table, void *arg1, void *arg2) {
