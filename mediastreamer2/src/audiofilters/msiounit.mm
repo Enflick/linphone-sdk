@@ -134,6 +134,7 @@ typedef enum _MSAudioUnitState{
 @property bool_t will_be_used;
 @property bool_t audio_session_activated;
 @property bool_t callkit_enabled;
+@property bool_t app_owns_audio_route;
 @property bool_t mic_enabled;
 @property bool_t zombified;
 @property bool_t stalled;
@@ -286,6 +287,12 @@ static bool apply_current_route_to_default_snd_card(MSSndCard *card){
 
 static int apply_sound_card_to_audio_session(MSSndCard * newCard) {
 	ms_message("apply_sound_card_to_audio_session()");
+	if ([[AudioUnitHolder sharedInstance] app_owns_audio_route]) {
+		// The app (e.g. its CallKit/route adapter) owns the AVAudioSession route: write neither the preferred input
+		// nor the speaker override. Linphone still tracks the selected card (update_audio_unit_holder_ms_snd_card).
+		ms_message("apply_sound_card_to_audio_session(): the app owns the audio route, not applying %s to the AVAudioSession.", newCard->name);
+		return 0;
+	}
 	AVAudioSession *audioSession = [AVAudioSession sharedInstance];
 	AVAudioSessionRouteDescription *currentRoute = [audioSession currentRoute];
 	NSError *err=nil;
@@ -342,6 +349,7 @@ ms_mutex_t mutex;
 		_write_filter=NULL;
 		_read_filter=NULL;
 		_will_be_used = FALSE;
+		_app_owns_audio_route = FALSE;
 		ms_mutex_init(&mutex,NULL);
 		_mic_enabled = TRUE;
 		_zombified = FALSE;
@@ -1054,6 +1062,12 @@ static void au_callkit_enabled(MSSndCard *obj, bool_t enabled) {
 	}
 }
 
+static void au_app_owns_audio_route(MSSndCard *obj, bool_t yesno) {
+	AudioUnitHolder *au_holder = [AudioUnitHolder sharedInstance];
+	[au_holder setApp_owns_audio_route:yesno];
+	ms_message("AudioUnit: the app owns the audio route: %s", yesno ? "yes" : "no");
+}
+
 static void au_configure(MSSndCard *obj) {
 	AudioUnitHolder *au_holder = [AudioUnitHolder sharedInstance];
 	update_audio_unit_holder_ms_snd_card(obj);
@@ -1079,7 +1093,8 @@ MSSndCardDesc au_card_desc={
 .callkit_enabled=au_callkit_enabled,
 .audio_route_changed=au_audio_route_changed,
 .configure=au_configure,
-.reload_requested=au_reload_requested
+.reload_requested=au_reload_requested,
+.app_owns_audio_route=au_app_owns_audio_route
 };
 
 static MSSndCard *au_card_new(const char* portName){

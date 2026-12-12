@@ -5829,6 +5829,7 @@ LinphoneStatus linphone_core_set_playback_device(LinphoneCore *lc, const char *d
 	if (card) lc->sound_conf.play_sndcard = ms_snd_card_ref(card);
 	if (card && (linphone_core_ready(lc) || !devid || strcmp(devid, ms_snd_card_get_string_id(card)) != 0))
 		linphone_config_set_string(lc->config, "sound", "playback_dev_id", ms_snd_card_get_string_id(card));
+	L_GET_CPP_PTR_FROM_C_OBJECT(lc)->soundcardApplyAppOwnsAudioRoute();
 	return 0;
 }
 
@@ -5841,6 +5842,7 @@ LinphoneStatus linphone_core_set_capture_device(LinphoneCore *lc, const char *de
 	if (card) lc->sound_conf.capt_sndcard = ms_snd_card_ref(card);
 	if (card && (linphone_core_ready(lc) || !devid || strcmp(devid, ms_snd_card_get_string_id(card)) != 0))
 		linphone_config_set_string(lc->config, "sound", "capture_dev_id", ms_snd_card_get_string_id(card));
+	L_GET_CPP_PTR_FROM_C_OBJECT(lc)->soundcardApplyAppOwnsAudioRoute();
 	return 0;
 }
 

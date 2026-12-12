@@ -93,6 +93,7 @@ typedef void (*MSSndCardUnloadFunc)(MSSndCardManager *obj);
 typedef void (*MSSndCardAudioSessionFunc)(struct _MSSndCard *obj, bool_t actived);
 typedef bool_t (*MSSndCardIsAudioSessionActiveFunc)(struct _MSSndCard *obj);
 typedef void (*MSSndCardCallKitFunc)(struct _MSSndCard *obj, bool_t enabled);
+typedef void (*MSSndCardAppOwnsAudioRouteFunc)(struct _MSSndCard *obj, bool_t yesno);
 typedef void (*MSSndCardAudioRouteFunc)(struct _MSSndCard *obj);
 typedef void (*MSSndCardConfigureFunc)(struct _MSSndCard *obj);
 
@@ -117,6 +118,7 @@ struct _MSSndCardDesc {
 	MSSndCardAudioRouteFunc audio_route_changed;
 	MSSndCardConfigureFunc configure;
 	MSSndCardReloadRequestedFunc reload_requested;
+	MSSndCardAppOwnsAudioRouteFunc app_owns_audio_route;
 };
 
 /**
@@ -780,6 +782,18 @@ MS2_PUBLIC void ms_snd_card_notify_audio_route_changed(MSSndCard *obj);
  * @param yesno    TRUE if app notifies is activated, FALSE otherwise. The default value is FALSE.
  */
 MS2_PUBLIC void ms_snd_card_app_notifies_activation(MSSndCard *obj, bool_t yesno);
+
+/**
+ * Used by application to tell the MSSndCard that the application owns the audio route. iOS only.
+ * When yesno is set to TRUE, the AudioUnit sound card no longer writes the AVAudioSession route (preferred input and
+ * speaker override) when a sound card is selected, when the audio unit is configured or after the audio session is
+ * activated: the application decides the route. The selected MSSndCard is still tracked as before.
+ * Other sound cards ignore it.
+ *
+ * @param obj      A sound card object.
+ * @param yesno    TRUE if the application owns the audio route, FALSE otherwise. The default value is FALSE.
+ */
+MS2_PUBLIC void ms_snd_card_set_app_owns_audio_route(MSSndCard *obj, bool_t yesno);
 
 /**
  * Used to configure audio session with default settings. Callkit usage.

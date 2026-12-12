@@ -1394,6 +1394,136 @@ static void local_ringtone_fallback_test(void) {
 	linphone_core_unref(lc);
 }
 
+/* CALL-2102: [sound] ios_app_owns_audio_route reaches the selected sound cards. */
+static struct {
+	MSSndCard *card; /* last card whose app_owns_audio_route method was called */
+	int true_calls;
+	int false_calls;
+	bool_t last_value;
+} app_route_record;
+static int app_route_card_generation = 0;
+
+static void app_route_record_reset(void) {
+	memset(&app_route_record, 0, sizeof(app_route_record));
+}
+
+static void app_route_test_card_app_owns_audio_route(MSSndCard *card, bool_t yesno) {
+	app_route_record.card = card;
+	app_route_record.last_value = yesno;
+	if (yesno) app_route_record.true_calls++;
+	else app_route_record.false_calls++;
+	ms_message("app_owns_audio_route(%s, %d)", ms_snd_card_get_string_id(card), (int)yesno);
+}
+
+static void app_route_test_card_detect(MSSndCardManager *m);
+
+static MSSndCardDesc app_route_test_snd_card_desc = {
+    .driver_type = "appRouteTest",
+    .detect = app_route_test_card_detect,
+    .app_owns_audio_route = app_route_test_card_app_owns_audio_route,
+};
+
+/* Every detection creates a card with a new id, so a reload drops the selected one and liblinphone falls back to the
+ * default card (this one, prepended), like iOS when the input in use is gone. */
+static void app_route_test_card_detect(MSSndCardManager *m) {
+	MSSndCard *card = ms_snd_card_new(&app_route_test_snd_card_desc);
+	card->name = ms_strdup_printf("App route test card %d", ++app_route_card_generation);
+	card->capabilities = MS_SND_CARD_CAP_PLAYBACK | MS_SND_CARD_CAP_CAPTURE;
+	card->latency = 0;
+	card->device_type = MS_SND_CARD_DEVICE_TYPE_BLUETOOTH;
+	ms_snd_card_manager_prepend_card(m, card);
+}
+
+static MSSndCard *app_route_test_card(MSSndCardManager *m) {
+	for (const bctbx_list_t *it = ms_snd_card_manager_get_list(m); it != NULL; it = it->next) {
+		MSSndCard *card = (MSSndCard *)it->data;
+		if (card->desc == &app_route_test_snd_card_desc) return card;
+	}
+	return NULL;
+}
+
+/* The selected playback and capture cards are the test card and the last value it received is expected. */
+static void app_route_check_selected(LinphoneCore *lc, MSSndCard *card, bool_t expected) {
+	BC_ASSERT_STRING_EQUAL(linphone_core_get_playback_device(lc), ms_snd_card_get_string_id(card));
+	BC_ASSERT_STRING_EQUAL(linphone_core_get_capture_device(lc), ms_snd_card_get_string_id(card));
+	BC_ASSERT_PTR_EQUAL(app_route_record.card, card);
+	BC_ASSERT_EQUAL(app_route_record.last_value, expected, int, "%d");
+	if (expected) {
+		BC_ASSERT_GREATER(app_route_record.true_calls, 1, int, "%d");
+		BC_ASSERT_EQUAL(app_route_record.false_calls, 0, int, "%d");
+	} else {
+		BC_ASSERT_GREATER(app_route_record.false_calls, 1, int, "%d");
+		BC_ASSERT_EQUAL(app_route_record.true_calls, 0, int, "%d");
+	}
+}
+
+static void ios_app_owns_audio_route_config(void) {
+	LinphoneCore *lc =
+	    linphone_factory_create_core_3(linphone_factory_get(), NULL, liblinphone_tester_get_empty_rc(), system_context);
+	LinphoneConfig *config;
+	MSSndCardManager *manager;
+	MSSndCard *card1, *card2, *card3, *card4;
+	if (!BC_ASSERT_PTR_NOT_NULL(lc)) return;
+	config = linphone_core_get_config(lc);
+	linphone_config_set_int(config, "lime", "enabled", 0);
+	linphone_core_start(lc);
+	BC_ASSERT_EQUAL(linphone_config_get_int(config, "sound", "ios_app_owns_audio_route", -1), -1, int, "%d");
+
+	manager = ms_factory_get_snd_card_manager(linphone_core_get_ms_factory(lc));
+	ms_snd_card_manager_register_desc(manager, &app_route_test_snd_card_desc);
+
+	/* Key unset: the card only ever gets FALSE. */
+	app_route_record_reset();
+	linphone_core_reload_sound_devices(lc);
+	card1 = app_route_test_card(manager);
+	if (!BC_ASSERT_PTR_NOT_NULL(card1)) goto end;
+	linphone_core_set_playback_device(lc, ms_snd_card_get_string_id(card1));
+	linphone_core_set_capture_device(lc, ms_snd_card_get_string_id(card1));
+	app_route_check_selected(lc, card1, FALSE);
+
+	/* Key set: the reload creates a new card object, which gets TRUE. */
+	linphone_config_set_int(config, "sound", "ios_app_owns_audio_route", 1);
+	app_route_record_reset();
+	linphone_core_reload_sound_devices(lc);
+	card2 = app_route_test_card(manager);
+	if (!BC_ASSERT_PTR_NOT_NULL(card2)) goto end;
+	BC_ASSERT_PTR_NOT_EQUAL(card2, card1);
+	app_route_check_selected(lc, card2, TRUE);
+
+	/* Again a new object, again TRUE. */
+	app_route_record_reset();
+	linphone_core_reload_sound_devices(lc);
+	card3 = app_route_test_card(manager);
+	if (!BC_ASSERT_PTR_NOT_NULL(card3)) goto end;
+	BC_ASSERT_PTR_NOT_EQUAL(card3, card2);
+	app_route_check_selected(lc, card3, TRUE);
+
+	/* Back to 0 (e.g. provisioning): the next selection turns it off. */
+	linphone_config_set_int(config, "sound", "ios_app_owns_audio_route", 0);
+	app_route_record_reset();
+	linphone_core_set_playback_device(lc, ms_snd_card_get_string_id(card3));
+	linphone_core_set_capture_device(lc, ms_snd_card_get_string_id(card3));
+	app_route_check_selected(lc, card3, FALSE);
+
+	/* Init path: stop + start runs linphone_core_init() again on the same ms2 factory, so sound_config_read()
+	 * selects the card from the config and passes the key. */
+	linphone_config_set_int(config, "sound", "ios_app_owns_audio_route", 1);
+	app_route_record_reset();
+	linphone_core_stop(lc);
+	BC_ASSERT_EQUAL(app_route_record.true_calls, 0, int, "%d");
+	linphone_core_start(lc);
+	BC_ASSERT_EQUAL(linphone_core_get_global_state(lc), LinphoneGlobalOn, int, "%i");
+	card4 = app_route_test_card(manager);
+	if (!BC_ASSERT_PTR_NOT_NULL(card4)) goto end;
+	app_route_check_selected(lc, card4, TRUE);
+
+end:
+	ms_snd_card_manager_unregister_desc(manager, &app_route_test_snd_card_desc);
+	linphone_core_reload_sound_devices(lc);
+	linphone_core_stop(lc);
+	linphone_core_unref(lc);
+}
+
 static void clean_auth_infos(void) {
 	LinphoneCore *lc =
 	    linphone_factory_create_core_3(linphone_factory_get(), NULL, liblinphone_tester_get_empty_rc(), system_context);
@@ -1454,6 +1584,7 @@ static test_t setup_tests[] = {
     TEST_NO_TAG("Migrate from call history database", migration_from_call_history_db),
     TEST_NO_TAG("Local ringtone fallback", local_ringtone_fallback_test),
     TEST_NO_TAG("Clean auth infos", clean_auth_infos),
+    TEST_NO_TAG("iOS app owns audio route config reaches the sound card", ios_app_owns_audio_route_config),
 };
 
 test_suite_t setup_test_suite = {"Setup",
