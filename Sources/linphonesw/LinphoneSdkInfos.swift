@@ -1,7 +1,7 @@
 import linphone
 
 public struct LinphoneSdkInfos {
-	public static let version = "5.5.13-pre.42+bc2cc49272"
+	public static let version = "5.5.13-pre.43+a703a9d7f3"
 	public static let branch = "main"
 }
 
