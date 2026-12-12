@@ -24,6 +24,7 @@
  * system does. The pause points are the holder's interacted_with_bluetooth_since_last_devices_reload getter (called
  * by the handler before it notifies) and a synchronous notify callback on the read filter.
  * Each case is meant to run in its own process: before the fix, cases A and B crash.
+ * The "App owns route" / "Default" cases (CALL-2102) are described further down.
  */
 
 #include "TargetConditionals.h"
@@ -35,6 +36,8 @@
 #import <objc/runtime.h>
 
 #include <atomic>
+#include <mutex>
+#include <string>
 
 #include <bctoolbox/defs.h>
 
@@ -420,10 +423,426 @@ end:
 	delete ctx;
 }
 
+/*
+ * CALL-2102: ms_snd_card_set_app_owns_audio_route(). The simulator does not change routes, so these cases observe the
+ * AVAudioSession writes themselves: -setPreferredInput:error: and -overrideOutputAudioPort:error: are swizzled to count
+ * the calls (the originals are not called), and -availableInputs / -currentRoute return fakes, so that the code paths
+ * are deterministic. Every swizzle is restored at the end of the case.
+ */
+static NSString *const kFakeBtInputName = @"Test BT headset";
+static NSString *const kFakeMicInputName = @"iPhone Microphone";
+
+@interface CALL2102FakePort : AVAudioSessionPortDescription {
+	NSString *_fakeName;
+	NSString *_fakeType;
+}
+- (instancetype)initWithFakeName:(NSString *)name type:(NSString *)type;
+@end
+
+@implementation CALL2102FakePort
+- (instancetype)initWithFakeName:(NSString *)name type:(NSString *)type {
+	if ((self = [super init])) {
+		_fakeName = [name copy];
+		_fakeType = [type copy];
+	}
+	return self;
+}
+- (void)dealloc {
+	[_fakeName release];
+	[_fakeType release];
+	[super dealloc];
+}
+- (NSString *)portName {
+	return _fakeName;
+}
+- (AVAudioSessionPort)portType {
+	return _fakeType;
+}
+- (NSString *)UID {
+	return _fakeName;
+}
+- (BOOL)hasHardwareVoiceCallProcessing {
+	return NO;
+}
+- (BOOL)isSpatialAudioEnabled {
+	return NO;
+}
+- (NSArray *)channels {
+	return nil;
+}
+- (NSArray *)dataSources {
+	return nil;
+}
+- (AVAudioSessionDataSourceDescription *)selectedDataSource {
+	return nil;
+}
+- (AVAudioSessionDataSourceDescription *)preferredDataSource {
+	return nil;
+}
+- (NSString *)description {
+	return [NSString stringWithFormat:@"<CALL2102FakePort %@ (%@)>", _fakeName, _fakeType];
+}
+@end
+
+@interface CALL2102FakeRoute : AVAudioSessionRouteDescription {
+	NSArray *_fakeInputs;
+	NSArray *_fakeOutputs;
+}
+- (instancetype)initWithFakeInputs:(NSArray *)inputs outputs:(NSArray *)outputs;
+@end
+
+@implementation CALL2102FakeRoute
+- (instancetype)initWithFakeInputs:(NSArray *)inputs outputs:(NSArray *)outputs {
+	if ((self = [super init])) {
+		_fakeInputs = [inputs retain];
+		_fakeOutputs = [outputs retain];
+	}
+	return self;
+}
+- (void)dealloc {
+	[_fakeInputs release];
+	[_fakeOutputs release];
+	[super dealloc];
+}
+- (NSArray *)inputs {
+	return _fakeInputs;
+}
+- (NSArray *)outputs {
+	return _fakeOutputs;
+}
+- (NSString *)description {
+	return [NSString stringWithFormat:@"<CALL2102FakeRoute inputs=%@ outputs=%@>", _fakeInputs, _fakeOutputs];
+}
+@end
+
+/* The fakes live for the whole process: a route change delivered on main may still hold one after the restore. */
+static NSArray *_fake_inputs_bt_mic = nil;
+static NSArray *_fake_inputs_mic = nil;
+static CALL2102FakeRoute *_fake_route = nil;
+static std::atomic<NSArray *> _fake_inputs{nil};
+
+static std::atomic<int> _preferred_input_calls{0};
+static std::atomic<int> _override_calls{0};
+static std::mutex _seam_mutex;
+static std::string _last_preferred_input;
+static long _last_override = -1;
+
+enum { SeamPreferredInput, SeamOverride, SeamAvailableInputs, SeamCurrentRoute, SeamCount };
+static Method _seam_methods[SeamCount];
+static IMP _seam_original_imps[SeamCount];
+static IMP _seam_block_imps[SeamCount];
+
+static void create_fakes(void) {
+	if (_fake_route) return;
+	CALL2102FakePort *bt = [[CALL2102FakePort alloc] initWithFakeName:kFakeBtInputName type:AVAudioSessionPortBluetoothHFP];
+	CALL2102FakePort *mic = [[CALL2102FakePort alloc] initWithFakeName:kFakeMicInputName type:AVAudioSessionPortBuiltInMic];
+	CALL2102FakePort *receiver = [[CALL2102FakePort alloc] initWithFakeName:@"Receiver" type:AVAudioSessionPortBuiltInReceiver];
+	_fake_inputs_bt_mic = [[NSArray alloc] initWithObjects:bt, mic, nil];
+	_fake_inputs_mic = [[NSArray alloc] initWithObjects:mic, nil];
+	_fake_route = [[CALL2102FakeRoute alloc] initWithFakeInputs:@[ mic ] outputs:@[ receiver ]];
+	[bt release];
+	[mic release];
+	[receiver release];
+}
+
+static void seam_reset_counts(void) {
+	std::lock_guard<std::mutex> lock(_seam_mutex);
+	_preferred_input_calls = 0;
+	_override_calls = 0;
+	_last_preferred_input.clear();
+	_last_override = -1;
+}
+
+static std::string seam_last_preferred_input(void) {
+	std::lock_guard<std::mutex> lock(_seam_mutex);
+	return _last_preferred_input;
+}
+
+static long seam_last_override(void) {
+	std::lock_guard<std::mutex> lock(_seam_mutex);
+	return _last_override;
+}
+
+static void seam_swizzle(int index, const char *selName, id block) {
+	Class cls = object_getClass([AVAudioSession sharedInstance]);
+	Method method = class_getInstanceMethod(cls, sel_registerName(selName));
+	BC_ASSERT_PTR_NOT_NULL(method);
+	if (!method) return;
+	_seam_methods[index] = method;
+	_seam_block_imps[index] = imp_implementationWithBlock(block);
+	_seam_original_imps[index] = method_setImplementation(method, _seam_block_imps[index]);
+}
+
+static void install_route_seam(void) {
+	create_fakes();
+	_fake_inputs = _fake_inputs_bt_mic;
+	seam_reset_counts();
+	seam_swizzle(SeamPreferredInput, "setPreferredInput:error:",
+	             ^BOOL(BCTBX_UNUSED(id self_), AVAudioSessionPortDescription *port, NSError **outError) {
+		           {
+			           std::lock_guard<std::mutex> lock(_seam_mutex);
+			           _last_preferred_input = port.portName ? std::string(port.portName.UTF8String) : std::string();
+			           _preferred_input_calls++;
+		           }
+		           ms_message(RC_LOG "seam: setPreferredInput:%s", port.portName.UTF8String);
+		           if (outError) *outError = nil;
+		           return YES;
+	             });
+	seam_swizzle(SeamOverride, "overrideOutputAudioPort:error:",
+	             ^BOOL(BCTBX_UNUSED(id self_), AVAudioSessionPortOverride portOverride, NSError **outError) {
+		           {
+			           std::lock_guard<std::mutex> lock(_seam_mutex);
+			           _last_override = (long)portOverride;
+			           _override_calls++;
+		           }
+		           ms_message(RC_LOG "seam: overrideOutputAudioPort:%ld", (long)portOverride);
+		           if (outError) *outError = nil;
+		           return YES;
+	             });
+	seam_swizzle(SeamAvailableInputs, "availableInputs", ^NSArray *(BCTBX_UNUSED(id self_)) {
+	  return _fake_inputs.load();
+	});
+	seam_swizzle(SeamCurrentRoute, "currentRoute", ^AVAudioSessionRouteDescription *(BCTBX_UNUSED(id self_)) {
+	  return _fake_route;
+	});
+}
+
+static void remove_route_seam(void) {
+	for (int i = 0; i < SeamCount; i++) {
+		if (_seam_methods[i] && _seam_original_imps[i]) method_setImplementation(_seam_methods[i], _seam_original_imps[i]);
+		if (_seam_block_imps[i]) imp_removeBlock(_seam_block_imps[i]);
+		_seam_methods[i] = NULL;
+		_seam_original_imps[i] = NULL;
+		_seam_block_imps[i] = NULL;
+	}
+}
+
+/* -1 if the holder has no such property (msiounit.mm without the switch). */
+static int holder_app_owns_audio_route(void) {
+	id holder = audio_unit_holder();
+	SEL sel = sel_registerName("app_owns_audio_route");
+	if (!holder || ![holder respondsToSelector:sel]) return -1;
+	return (int)((bool_t(*)(id, SEL))objc_msgSend)(holder, sel);
+}
+
+static MSSndCard *holder_card(void) {
+	id holder = audio_unit_holder();
+	if (!holder) return NULL;
+	return ((MSSndCard * (*)(id, SEL)) objc_msgSend)(holder, sel_registerName("ms_snd_card"));
+}
+
+static void holder_call(const char *selName) {
+	id holder = audio_unit_holder();
+	if (holder) ((void (*)(id, SEL))objc_msgSend)(holder, sel_registerName(selName));
+}
+
+static void holder_set_audio_session_configured(bool_t configured) {
+	id holder = audio_unit_holder();
+	if (holder) ((void (*)(id, SEL, bool_t))objc_msgSend)(holder, sel_registerName("setAudio_session_configured:"), configured);
+}
+
+static MSSndCard *find_au_card_by_port(NSString *portName) {
+	std::string name = std::string("[") + portName.UTF8String + "]";
+	MSSndCardManager *manager = ms_factory_get_snd_card_manager(_factory);
+	for (const bctbx_list_t *it = ms_snd_card_manager_get_list(manager); it != NULL; it = it->next) {
+		MSSndCard *card = (MSSndCard *)it->data;
+		if (strcmp(ms_snd_card_get_driver_type(card), "AU") == 0 && strcmp(ms_snd_card_get_name(card), name.c_str()) == 0) {
+			return card;
+		}
+	}
+	return NULL;
+}
+
+/* Fake inputs [BT, mic], reload, take the BT card (non-CallKit) and set the switch on it. */
+static MSSndCard *reload_and_take_bt_card(bool_t app_owns_route) {
+	_fake_inputs = _fake_inputs_bt_mic;
+	ms_snd_card_manager_reload(ms_factory_get_snd_card_manager(_factory));
+	MSSndCard *bt = find_au_card_by_port(kFakeBtInputName);
+	BC_ASSERT_PTR_NOT_NULL(bt);
+	if (!bt) return NULL;
+	ms_snd_card_app_notifies_activation(bt, FALSE);
+	ms_snd_card_set_app_owns_audio_route(bt, app_owns_route);
+	int flag = holder_app_owns_audio_route();
+	ms_message(RC_LOG "switch set to %i on [%s], holder flag=%i", (int)app_owns_route, ms_snd_card_get_string_id(bt), flag);
+	if (app_owns_route) {
+		BC_ASSERT_EQUAL(flag, 1, int, "%d");
+	} else {
+		BC_ASSERT_NOT_EQUAL(flag, 1, int, "%d");
+	}
+	return bt;
+}
+
+/* Turns the switch off again, restores AVAudioSession and reloads the real cards. */
+static void app_route_case_cleanup(void) {
+	MSSndCard *card = find_default_au_card();
+	if (card) ms_snd_card_set_app_owns_audio_route(card, FALSE);
+	BC_ASSERT_NOT_EQUAL(holder_app_owns_audio_route(), 1, int, "%d");
+	remove_route_seam();
+	ms_snd_card_manager_reload(ms_factory_get_snd_card_manager(_factory));
+}
+
+/* (a) What liblinphone does after linphone_core_reload_sound_devices() when the input in use is gone: it falls back
+ * to the built-in microphone (MS_AUDIO_CAPTURE_SET_INTERNAL_ID), then e.g. selects the speaker. */
+static void card_change_after_reload(bool_t app_owns_route) {
+	MSFilter *read = NULL;
+	MSFilter *write = NULL;
+	MSSndCard *bt, *mic, *speaker;
+	int mic_preferred, mic_override, speaker_preferred, speaker_override;
+	std::string mic_port;
+	long speaker_value;
+
+	install_route_seam();
+	bt = reload_and_take_bt_card(app_owns_route);
+	if (!bt) goto end;
+	read = ms_snd_card_create_reader(bt);
+	write = ms_snd_card_create_writer(bt);
+	BC_ASSERT_PTR_NOT_NULL(read);
+	BC_ASSERT_PTR_NOT_NULL(write);
+	if (!read || !write) goto end;
+	BC_ASSERT_PTR_EQUAL(holder_card(), bt);
+
+	/* The BT input is gone: reload, as liblinphone does on a route change that needs a device list update. */
+	_fake_inputs = _fake_inputs_mic;
+	ms_snd_card_manager_reload(ms_factory_get_snd_card_manager(_factory));
+	BC_ASSERT_PTR_NULL(find_au_card_by_port(kFakeBtInputName));
+	mic = find_au_card_by_port(kFakeMicInputName);
+	speaker = find_au_card_by_port(@"Speaker");
+	BC_ASSERT_PTR_NOT_NULL(mic);
+	BC_ASSERT_PTR_NOT_NULL(speaker);
+	if (!mic || !speaker) goto end;
+
+	seam_reset_counts();
+	BC_ASSERT_EQUAL(ms_filter_call_method(read, MS_AUDIO_CAPTURE_SET_INTERNAL_ID, mic), 0, int, "%d");
+	mic_preferred = _preferred_input_calls.load();
+	mic_override = _override_calls.load();
+	mic_port = seam_last_preferred_input();
+	BC_ASSERT_PTR_EQUAL(holder_card(), mic);
+
+	seam_reset_counts();
+	BC_ASSERT_EQUAL(ms_filter_call_method(write, MS_AUDIO_PLAYBACK_SET_INTERNAL_ID, speaker), 0, int, "%d");
+	speaker_preferred = _preferred_input_calls.load();
+	speaker_override = _override_calls.load();
+	speaker_value = seam_last_override();
+	BC_ASSERT_PTR_EQUAL(holder_card(), speaker);
+
+	ms_message(RC_LOG "reload card change result (app owns route=%i): mic card: setPreferredInput=%i [%s] "
+	                  "overrideOutputAudioPort=%i; speaker card: setPreferredInput=%i overrideOutputAudioPort=%i (%ld)",
+	           (int)app_owns_route, mic_preferred, mic_port.c_str(), mic_override, speaker_preferred, speaker_override,
+	           speaker_value);
+	if (app_owns_route) {
+		BC_ASSERT_EQUAL(mic_preferred, 0, int, "%d");
+		BC_ASSERT_EQUAL(mic_override, 0, int, "%d");
+		BC_ASSERT_EQUAL(speaker_preferred, 0, int, "%d");
+		BC_ASSERT_EQUAL(speaker_override, 0, int, "%d");
+	} else {
+		BC_ASSERT_EQUAL(mic_preferred, 1, int, "%d");
+		BC_ASSERT_STRING_EQUAL(mic_port.c_str(), kFakeMicInputName.UTF8String);
+		BC_ASSERT_EQUAL(mic_override, 0, int, "%d");
+		BC_ASSERT_EQUAL(speaker_preferred, 0, int, "%d");
+		BC_ASSERT_EQUAL(speaker_override, 1, int, "%d");
+		BC_ASSERT_EQUAL(speaker_value, (long)AVAudioSessionPortOverrideSpeaker, long, "%ld");
+	}
+end:
+	if (read) ms_filter_destroy(read);
+	if (write) ms_filter_destroy(write);
+	app_route_case_cleanup();
+}
+
+/* (b) configure_audio_session() (setActive:TRUE then the re-apply of a non-microphone card) and
+ * configure_audio_unit(), called directly on the holder, as check_audio_unit_is_up() does. */
+static void configure_and_activate(bool_t app_owns_route) {
+	MSFilter *read = NULL;
+	MSFilter *write = NULL;
+	MSSndCard *bt;
+	int activate_preferred, activate_override, unit_preferred, unit_override, state_after_configure;
+	std::string activate_port, unit_port;
+
+	install_route_seam();
+	bt = reload_and_take_bt_card(app_owns_route);
+	if (!bt) goto end;
+	read = ms_snd_card_create_reader(bt);
+	write = ms_snd_card_create_writer(bt);
+	BC_ASSERT_PTR_NOT_NULL(read);
+	BC_ASSERT_PTR_NOT_NULL(write);
+	if (!read || !write) goto end;
+	BC_ASSERT_PTR_EQUAL(holder_card(), bt);
+	BC_ASSERT_EQUAL(audio_unit_state(), 0, int, "%d"); /* MSAudioUnitNotCreated */
+
+	holder_set_audio_session_configured(FALSE);
+	seam_reset_counts();
+	holder_call("configure_audio_session");
+	activate_preferred = _preferred_input_calls.load();
+	activate_override = _override_calls.load();
+	activate_port = seam_last_preferred_input();
+
+	seam_reset_counts();
+	holder_call("create_audio_unit");
+	BC_ASSERT_EQUAL(audio_unit_state(), 1, int, "%d"); /* MSAudioUnitCreated */
+	holder_call("configure_audio_unit");
+	state_after_configure = audio_unit_state();
+	BC_ASSERT_EQUAL(state_after_configure, 2, int, "%d"); /* MSAudioUnitConfigured */
+	unit_preferred = _preferred_input_calls.load();
+	unit_override = _override_calls.load();
+	unit_port = seam_last_preferred_input();
+	BC_ASSERT_PTR_EQUAL(holder_card(), bt);
+
+	ms_message(RC_LOG "configure/activate result (app owns route=%i): configure_audio_session: setPreferredInput=%i "
+	                  "[%s] overrideOutputAudioPort=%i; create+configure_audio_unit: setPreferredInput=%i [%s] "
+	                  "overrideOutputAudioPort=%i, audio unit state %i",
+	           (int)app_owns_route, activate_preferred, activate_port.c_str(), activate_override, unit_preferred,
+	           unit_port.c_str(), unit_override, state_after_configure);
+	if (app_owns_route) {
+		BC_ASSERT_EQUAL(activate_preferred, 0, int, "%d");
+		BC_ASSERT_EQUAL(activate_override, 0, int, "%d");
+		BC_ASSERT_EQUAL(unit_preferred, 0, int, "%d");
+		BC_ASSERT_EQUAL(unit_override, 0, int, "%d");
+	} else {
+		BC_ASSERT_GREATER(activate_preferred, 1, int, "%d");
+		BC_ASSERT_STRING_EQUAL(activate_port.c_str(), kFakeBtInputName.UTF8String);
+		BC_ASSERT_GREATER(unit_preferred, 1, int, "%d");
+		BC_ASSERT_STRING_EQUAL(unit_port.c_str(), kFakeBtInputName.UTF8String);
+	}
+end:
+	/* Like the stream teardown: the last filter's uninit destroys the audio unit (will_be_used is FALSE). */
+	if (read) ms_filter_destroy(read);
+	if (write) ms_filter_destroy(write);
+	BC_ASSERT_EQUAL(audio_unit_state(), 0, int, "%d");
+	app_route_case_cleanup();
+}
+
+static void app_owns_route_no_write_after_reload_card_change(void) {
+	@autoreleasepool {
+		card_change_after_reload(TRUE);
+	}
+}
+
+static void default_route_written_after_reload_card_change(void) {
+	@autoreleasepool {
+		card_change_after_reload(FALSE);
+	}
+}
+
+static void app_owns_route_no_write_on_configure_activate(void) {
+	@autoreleasepool {
+		configure_and_activate(TRUE);
+	}
+}
+
+static void default_route_written_on_configure_activate(void) {
+	@autoreleasepool {
+		configure_and_activate(FALSE);
+	}
+}
+
 static test_t iounit_route_change_tests[] = {
     TEST_NO_TAG("Route change during teardown (null filter)", route_change_during_teardown_null_filter),
     TEST_NO_TAG("Teardown while the notification is being delivered", teardown_while_notification_delivered),
-    TEST_NO_TAG("Route change on a live call is delivered", route_change_on_live_call_delivered)};
+    TEST_NO_TAG("Route change on a live call is delivered", route_change_on_live_call_delivered),
+    TEST_NO_TAG("App owns route: no route write after a reload card change",
+                app_owns_route_no_write_after_reload_card_change),
+    TEST_NO_TAG("Default: route written after a reload card change", default_route_written_after_reload_card_change),
+    TEST_NO_TAG("App owns route: no route write on configure/activate", app_owns_route_no_write_on_configure_activate),
+    TEST_NO_TAG("Default: route written on configure/activate", default_route_written_on_configure_activate)};
 
 test_suite_t iounit_route_change_test_suite = {"IOUnit route change",
                                                route_change_before_all,

@@ -176,6 +176,7 @@ public:
 	bool soundcardIsAudioSessionActive();
 	void soundcardConfigureAudioSession();
 	void soundcardEnableCallkit(bool enabled);
+	void soundcardApplyAppOwnsAudioRoute();
 	void soundcardAudioRouteChanged();
 	LinphoneStatus terminateAllCalls();
 

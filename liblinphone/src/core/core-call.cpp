@@ -369,6 +369,17 @@ void Core::soundcardEnableCallkit(bool enabled) {
 	}
 }
 
+void Core::soundcardApplyAppOwnsAudioRoute() {
+	// iOS only (ignored by the other sound cards): when set, the app owns the AVAudioSession route.
+	// Always passed, so that a provisioning change back to 0 turns it off.
+	LinphoneCore *lc = getCCore();
+	bool_t appOwnsAudioRoute = !!linphone_config_get_int(lc->config, "sound", "ios_app_owns_audio_route", 0);
+	MSSndCard *playCard = lc->sound_conf.play_sndcard;
+	MSSndCard *captCard = lc->sound_conf.capt_sndcard;
+	if (playCard) ms_snd_card_set_app_owns_audio_route(playCard, appOwnsAudioRoute);
+	if (captCard && captCard != playCard) ms_snd_card_set_app_owns_audio_route(captCard, appOwnsAudioRoute);
+}
+
 void Core::soundcardAudioRouteChanged() {
 	MSSndCard *card = getCCore()->sound_conf.play_sndcard;
 	if (card) {

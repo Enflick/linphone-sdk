@@ -545,6 +545,10 @@ void ms_snd_card_app_notifies_activation(MSSndCard *obj, bool_t yesno) {
 	if (obj->desc->callkit_enabled != NULL) obj->desc->callkit_enabled(obj, yesno);
 }
 
+void ms_snd_card_set_app_owns_audio_route(MSSndCard *obj, bool_t yesno) {
+	if (obj != NULL && obj->desc->app_owns_audio_route != NULL) obj->desc->app_owns_audio_route(obj, yesno);
+}
+
 void ms_snd_card_configure_audio_session(MSSndCard *obj) {
 	if (obj->desc->configure != NULL) obj->desc->configure(obj);
 }
