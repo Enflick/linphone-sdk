@@ -60,6 +60,7 @@ typedef struct fake_proxy {
 typedef struct call_repair_test {
 	belle_sip_tester_endpoint_t *phone;
 	fake_proxy_t proxy;
+	fake_proxy_t other_proxy;                  /* another proxy address, started only by the tests that use it */
 	belle_sip_server_transaction_t *invite_tr; /* the INVITE server transaction, ref'd by the test */
 	int invites;
 	int options_ok;
@@ -236,6 +237,7 @@ static int call_repair_wait_for(call_repair_test_t *test, int *counter, int valu
 	do {
 		belle_sip_stack_sleep(test->phone->stack, 10);
 		proxy_iterate(&test->proxy);
+		if (test->other_proxy.listen_fd >= 0) proxy_iterate(&test->other_proxy);
 		if (counter && *counter >= value) return TRUE;
 	} while (belle_sip_time_ms() < end);
 	return counter == NULL;
@@ -285,11 +287,11 @@ static void phone_send_response(call_repair_test_t *test, int code) {
 	belle_sip_server_transaction_send_response(test->invite_tr, belle_sip_response_create_from_request(req, code));
 }
 
-/* The phone sends an OPTIONS to the proxy, the way it re-registers after a connection loss: this opens a connection
+/* The phone sends an OPTIONS to a proxy, the way it re-registers after a connection loss: this opens a connection
  * if there is none.*/
-static void phone_send_options(call_repair_test_t *test) {
+static void phone_send_options_to(call_repair_test_t *test, fake_proxy_t *proxy) {
 	belle_sip_provider_t *prov = test->phone->provider;
-	char *uri = belle_sip_strdup_printf("sip:127.0.0.1:%i;transport=tcp", test->proxy.port);
+	char *uri = belle_sip_strdup_printf("sip:127.0.0.1:%i;transport=tcp", proxy->port);
 	belle_sip_request_t *req = belle_sip_request_create(
 	    belle_sip_uri_parse(uri), "OPTIONS", belle_sip_provider_create_call_id(prov),
 	    belle_sip_header_cseq_create(1, "OPTIONS"),
@@ -298,6 +300,10 @@ static void phone_send_options(call_repair_test_t *test) {
 	belle_sip_client_transaction_t *tr = belle_sip_provider_create_client_transaction(prov, req);
 	BC_ASSERT_EQUAL(belle_sip_client_transaction_send_request(tr), 0, int, "%d");
 	belle_sip_free(uri);
+}
+
+static void phone_send_options(call_repair_test_t *test) {
+	phone_send_options_to(test, &test->proxy);
 }
 
 /* The proxy sends an INVITE on the given connection. Its Via sent-by is the proxy's listening address, so that
@@ -323,6 +329,7 @@ static void proxy_send_invite(call_repair_test_t *test, int conn) {
 static void call_repair_test_start(call_repair_test_t *test, belle_sip_listener_callbacks_t *cbs) {
 	memset(test, 0, sizeof(*test));
 	memset(cbs, 0, sizeof(*cbs));
+	test->other_proxy.listen_fd = -1;
 	cbs->process_request_event = phone_process_request_event;
 	cbs->process_response_event = phone_process_response_event;
 	cbs->process_io_error = phone_process_io_error;
@@ -360,6 +367,7 @@ static void call_repair_test_end(call_repair_test_t *test, int last_conn) {
 	call_repair_wait_for(test, NULL, 0, 200);
 	belle_sip_tester_destroy_endpoint(test->phone);
 	proxy_stop(&test->proxy);
+	proxy_stop(&test->other_proxy);
 }
 
 /* After the drop, keeps the call ringing past 32*T1 (+4 s): no 503 may arrive, on any connection.*/
@@ -477,11 +485,101 @@ end:
 	call_repair_test_end(&test, 2);
 }
 
+/* The phone reconnects (OPTIONS on connection #2, like a re-REGISTER) but sends no response before the call-repair
+ * timer fires: the timer finds connection #2 to the response's return hop up and keeps the call. The final response
+ * then goes on connection #2.*/
+static void ringing_call_recovered_by_new_connection_without_response(void) {
+	call_repair_test_t test;
+	belle_sip_listener_callbacks_t cbs;
+	uint64_t drop_time;
+
+	call_repair_test_start(&test, &cbs);
+	if (!test.invite_tr) goto end;
+	drop_time = test.last_io_error_time;
+
+	phone_send_options(&test);
+	BC_ASSERT_TRUE(call_repair_wait_for(&test, &test.options_ok, 2, 5000));
+	BC_ASSERT_EQUAL(test.proxy.nconns, 2, int, "%d");
+	BC_ASSERT_EQUAL(test.proxy.options[1], 1, int, "%d");
+
+	check_no_503_after_recovery(&test, drop_time);
+	BC_ASSERT_EQUAL(test.proxy.nconns, 2, int, "%d");
+
+	phone_send_response(&test, 486);
+	BC_ASSERT_TRUE(call_repair_wait_for(&test, &test.proxy.busy[1], 1, 5000));
+	BC_ASSERT_EQUAL(test.proxy.nconns, 2, int, "%d");
+	BC_ASSERT_EQUAL(test.proxy.total_503, 0, int, "%d");
+end:
+	call_repair_test_end(&test, 1);
+}
+
+/* The phone reconnects, but to another proxy address only: nothing goes to the response's return hop, so the timer
+ * answers 503 32*T1 after the drop, on a new connection to the original proxy.*/
+static void ringing_call_reconnected_to_another_address_not_recovered(void) {
+	call_repair_test_t test;
+	belle_sip_listener_callbacks_t cbs;
+
+	call_repair_test_start(&test, &cbs);
+	if (!test.invite_tr) goto end;
+	proxy_start(&test.other_proxy);
+
+	phone_send_options_to(&test, &test.other_proxy);
+	BC_ASSERT_TRUE(call_repair_wait_for(&test, &test.options_ok, 2, 5000));
+	BC_ASSERT_EQUAL(test.other_proxy.nconns, 1, int, "%d");
+	BC_ASSERT_EQUAL(test.other_proxy.options[0], 1, int, "%d");
+	BC_ASSERT_EQUAL(test.proxy.nconns, 1, int, "%d");
+
+	check_503_after_drop(&test, test.last_io_error_time, 1);
+	BC_ASSERT_EQUAL(test.proxy.nconns, 2, int, "%d");
+	BC_ASSERT_EQUAL(test.other_proxy.nconns, 1, int, "%d");
+	BC_ASSERT_EQUAL(test.other_proxy.total_503, 0, int, "%d");
+end:
+	call_repair_test_end(&test, 1);
+}
+
+/* Like the previous case until the call-repair timer has fired and kept connection #2, then connection #2 drops: the
+ * transaction uses connection #2, so a new call-repair timer answers 503 32*T1 after the second drop.*/
+static void ringing_call_recovered_without_response_then_dropped_again(void) {
+	call_repair_test_t test;
+	belle_sip_listener_callbacks_t cbs;
+	uint64_t first_drop_time, deadline, now;
+
+	call_repair_test_start(&test, &cbs);
+	if (!test.invite_tr) goto end;
+	first_drop_time = test.last_io_error_time;
+
+	phone_send_options(&test);
+	BC_ASSERT_TRUE(call_repair_wait_for(&test, &test.options_ok, 2, 5000));
+	BC_ASSERT_EQUAL(test.proxy.nconns, 2, int, "%d");
+
+	deadline = first_drop_time + (uint64_t)call_repair_timeout_ms(&test) + 1000;
+	now = belle_sip_time_ms();
+	if (deadline > now) call_repair_wait_for(&test, NULL, 0, (int)(deadline - now));
+	BC_ASSERT_EQUAL(test.proxy.total_503, 0, int, "%d");
+	BC_ASSERT_EQUAL(invite_tr_state(&test), BELLE_SIP_TRANSACTION_PROCEEDING, int, "%d");
+
+	proxy_close_conn(&test.proxy, 1);
+	BC_ASSERT_TRUE(call_repair_wait_for(&test, &test.server_io_errors, 2, 5000));
+	belle_sip_message("Call repair test: second drop %i ms after the first one",
+	                  (int)(test.last_io_error_time - first_drop_time));
+
+	check_503_after_drop(&test, test.last_io_error_time, 2);
+	BC_ASSERT_EQUAL(test.proxy.nconns, 3, int, "%d");
+end:
+	call_repair_test_end(&test, 2);
+}
+
 static test_t call_repair_tests[] = {
     TEST_NO_TAG("Ringing call recovered on a new connection", ringing_call_recovered_on_new_connection),
     TEST_NO_TAG("Ringing call recovered by its response", ringing_call_recovered_by_response),
     TEST_NO_TAG("Ringing call not recovered", ringing_call_not_recovered),
-    TEST_NO_TAG("Ringing call recovered then dropped again", ringing_call_recovered_then_dropped_again)};
+    TEST_NO_TAG("Ringing call recovered then dropped again", ringing_call_recovered_then_dropped_again),
+    TEST_NO_TAG("Ringing call recovered by a new connection without a response",
+                ringing_call_recovered_by_new_connection_without_response),
+    TEST_NO_TAG("Ringing call reconnected to another address not recovered",
+                ringing_call_reconnected_to_another_address_not_recovered),
+    TEST_NO_TAG("Ringing call recovered without a response then dropped again",
+                ringing_call_recovered_without_response_then_dropped_again)};
 
 test_suite_t call_repair_test_suite = {"Call repair",
                                        NULL,
