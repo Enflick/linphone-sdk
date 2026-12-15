@@ -740,6 +740,42 @@ ms_mutex_t mutex;
 	}
 }
 
+/*
+ * Sets the write filter's bufferizer to the audio unit's rate and sends MS_FILTER_OUTPUT_FMT_CHANGED to both filters, so
+ * that audiostream.c reconfigures its resamplers. Its callbacks are synchronous: they run here and re-enter the filters
+ * through get_rate() -> configure_audio_session().
+ * Callers: handle_sample_rate_change() (CallKit activation and route change threads) and check_audio_unit_is_up() (the
+ * thread attaching the graph, the ticker thread on a stall restart, the CallKit activation thread, the worker thread).
+ * Everything runs under the holder mutex, so au_read_uninit()/au_write_uninit() cannot free a filter in use (as in
+ * onAudioRouteChange). Lock order: holder mutex -> write filter's d->mutex, as in au_write_cb().
+ * The filters are notified only when the unit is started: configure_audio_session() then returns before any
+ * AVAudioSession call and takes no lock, so the holder mutex stays a leaf w.r.t. Core Audio. Before that they move no
+ * audio (au_read_process/au_write_process), and check_audio_unit_is_up() notifies them when it starts the unit.
+ * So the callbacks must not take the holder mutex (set_internal_id, creating or destroying an MSAURead/MSAUWrite).
+ */
+static void notify_filters_of_audio_unit_rate(AudioUnitHolder *au_holder, int rate){
+	[au_holder mutex_lock];
+	MSFilter *write_filter = [au_holder write_filter];
+	MSFilter *read_filter = [au_holder read_filter];
+	if (write_filter && write_filter->data) {
+		au_filter_write_data_t *ft=(au_filter_write_data_t*)write_filter->data;
+		ms_mutex_lock(&ft->mutex);
+		ms_flow_controlled_bufferizer_set_samplerate(ft->bufferizer, rate);
+		ms_mutex_unlock(&ft->mutex);
+	}
+	if ([au_holder audio_unit_state] != MSAudioUnitStarted) {
+		[au_holder mutex_unlock];
+		ms_message("MSAURead/MSAUWrite: audio unit not started, the filters will be told the rate (%i) when it starts.", rate);
+		return;
+	}
+	if (write_filter) {
+		ms_filter_notify_no_arg(write_filter, MS_FILTER_OUTPUT_FMT_CHANGED);
+	}
+	if (read_filter) {
+		ms_filter_notify_no_arg(read_filter, MS_FILTER_OUTPUT_FMT_CHANGED);
+	}
+	[au_holder mutex_unlock];
+}
 
 -(void) check_audio_unit_is_up {
 	[self configure_audio_session];
@@ -750,7 +786,15 @@ ms_mutex_t mutex;
 		[self configure_audio_unit];
 	}
 	if (_audio_unit_state == MSAudioUnitConfigured){
-		[self start_audio_unit:0];
+		if ([self start_audio_unit:0]) {
+			/*
+			 * Tell the filters even if _rate did not change: the session rate can change between audiostream.c's
+			 * resampler setup and the unit creation, and configure_audio_session(), get_rate(), the set-rate methods
+			 * and au_configure() all store _rate, so a check for a changed _rate misses it. audiostream.c registers its
+			 * callbacks only after it configured the resamplers.
+			 */
+			notify_filters_of_audio_unit_rate(self, (int)_rate);
+		}
 	}
 	if (_audio_unit_state == MSAudioUnitStarted){
 		ms_message("check_audio_unit_is_up(): audio unit is started.");
@@ -970,15 +1014,7 @@ static void handle_sample_rate_change(int force){
 		[au_holder start_audio_unit:0];
 	}
 
-	if ([au_holder write_filter]) {
-		au_filter_write_data_t *ft=(au_filter_write_data_t*)[au_holder write_filter]->data;
-		ms_flow_controlled_bufferizer_set_samplerate(ft->bufferizer, rate);
-		ms_filter_notify_no_arg([au_holder write_filter], MS_FILTER_OUTPUT_FMT_CHANGED);
-	}
-	if ([au_holder read_filter]) {
-		ms_filter_notify_no_arg([au_holder read_filter], MS_FILTER_OUTPUT_FMT_CHANGED);
-	}
-
+	notify_filters_of_audio_unit_rate(au_holder, rate);
 }
 
 static void au_audio_route_changed(MSSndCard *obj) {
