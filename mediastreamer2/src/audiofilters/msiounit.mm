@@ -121,6 +121,7 @@ typedef enum _MSAudioUnitState{
 @property AudioUnit	audio_unit;
 @property MSAudioUnitState audio_unit_state;
 @property unsigned int	rate;
+@property unsigned int	configured_rate; /* the rate configure_audio_unit() set on the unit; 0 when it is not Configured/Started */
 @property unsigned int	bits;
 @property unsigned int	nchannels;
 @property uint64_t last_failed_iounit_start_time;
@@ -151,6 +152,7 @@ typedef enum _MSAudioUnitState{
 -(void)stop_audio_unit_with_param:(bool_t) isConfigured;
 -(void)stop_audio_unit;
 -(void)destroy_audio_unit: (bool_t) with_snd_card;
+-(unsigned int)unit_rate;
 -(void)mutex_lock;
 -(void)mutex_unlock;
 
@@ -344,6 +346,7 @@ ms_mutex_t mutex;
 		ms_debug("au_init");
 		_bits=16;
 		_rate=defaultSampleRate;
+		_configured_rate=0;
 		_nchannels=1;
 		_ms_snd_card=NULL;
 		_write_filter=NULL;
@@ -433,7 +436,10 @@ ms_mutex_t mutex;
 
 	AudioStreamBasicDescription audioFormat;
 	/*card sampling rate is fixed at that time*/
-	audioFormat.mSampleRate			= _rate;
+	/* Read _rate once: another thread can store a new session rate in it while the unit is configured but not started. */
+	unsigned int rate = _rate;
+	_configured_rate = rate;
+	audioFormat.mSampleRate			= rate;
 	audioFormat.mFormatID			= kAudioFormatLinearPCM;
 	audioFormat.mFormatFlags		= kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
 	audioFormat.mFramesPerPacket	= 1;
@@ -588,6 +594,7 @@ ms_mutex_t mutex;
 		_audio_session_configured = isConfigured;
 		check_audiounit_call( AudioUnitUninitialize(_audio_unit) );
 		_audio_unit_state = MSAudioUnitCreated;
+		_configured_rate = 0;
 	}
 }
 
@@ -633,6 +640,17 @@ ms_mutex_t mutex;
 			_zombified = FALSE;
 		}
 	}
+}
+
+/*
+ * The rate the filters must use: the one the unit was configured with while it is Configured or Started, else _rate.
+ * Reads only ivars and takes no lock, so it can run inside the filters' synchronous callbacks.
+ */
+-(unsigned int)unit_rate {
+	MSAudioUnitState state = _audio_unit_state;
+	unsigned int configured_rate = _configured_rate;
+	if ((state == MSAudioUnitConfigured || state == MSAudioUnitStarted) && configured_rate != 0) return configured_rate;
+	return _rate;
 }
 
 -(void)mutex_lock {
@@ -740,6 +758,44 @@ ms_mutex_t mutex;
 	}
 }
 
+/*
+ * Sets the write filter's bufferizer to the audio unit's rate and sends MS_FILTER_OUTPUT_FMT_CHANGED to both filters, so
+ * that audiostream.c reconfigures its resamplers. Its callbacks are synchronous: they run here and re-enter the filters
+ * through get_rate() -> configure_audio_session().
+ * Callers: handle_sample_rate_change() (CallKit activation and route change threads) and check_audio_unit_is_up() (the
+ * thread attaching the graph, the ticker thread on a stall restart, the CallKit activation thread, the worker thread)
+ * and mute_mic() (when its restart changed the unit's rate). They pass the rate the unit was configured with once it is
+ * started (unit_rate), which is what get_rate() returns then.
+ * Everything runs under the holder mutex, so au_read_uninit()/au_write_uninit() cannot free a filter in use (as in
+ * onAudioRouteChange). Lock order: holder mutex -> write filter's d->mutex, as in au_write_cb().
+ * The filters are notified only when the unit is started: configure_audio_session() then returns before any
+ * AVAudioSession call and takes no lock, so the holder mutex stays a leaf w.r.t. Core Audio. Before that they move no
+ * audio (au_read_process/au_write_process), and check_audio_unit_is_up() notifies them when it starts the unit.
+ * So the callbacks must not take the holder mutex (set_internal_id, creating or destroying an MSAURead/MSAUWrite).
+ */
+static void notify_filters_of_audio_unit_rate(AudioUnitHolder *au_holder, int rate){
+	[au_holder mutex_lock];
+	MSFilter *write_filter = [au_holder write_filter];
+	MSFilter *read_filter = [au_holder read_filter];
+	if (write_filter && write_filter->data) {
+		au_filter_write_data_t *ft=(au_filter_write_data_t*)write_filter->data;
+		ms_mutex_lock(&ft->mutex);
+		ms_flow_controlled_bufferizer_set_samplerate(ft->bufferizer, rate);
+		ms_mutex_unlock(&ft->mutex);
+	}
+	if ([au_holder audio_unit_state] != MSAudioUnitStarted) {
+		[au_holder mutex_unlock];
+		ms_message("MSAURead/MSAUWrite: audio unit not started, the filters will be told the rate (%i) when it starts.", rate);
+		return;
+	}
+	if (write_filter) {
+		ms_filter_notify_no_arg(write_filter, MS_FILTER_OUTPUT_FMT_CHANGED);
+	}
+	if (read_filter) {
+		ms_filter_notify_no_arg(read_filter, MS_FILTER_OUTPUT_FMT_CHANGED);
+	}
+	[au_holder mutex_unlock];
+}
 
 -(void) check_audio_unit_is_up {
 	[self configure_audio_session];
@@ -750,7 +806,17 @@ ms_mutex_t mutex;
 		[self configure_audio_unit];
 	}
 	if (_audio_unit_state == MSAudioUnitConfigured){
-		[self start_audio_unit:0];
+		if ([self start_audio_unit:0]) {
+			/*
+			 * Tell the filters even if _rate did not change: the session rate can change between audiostream.c's
+			 * resampler setup and the unit creation, and configure_audio_session(), get_rate(), the set-rate methods
+			 * and au_configure() all store _rate, so a check for a changed _rate misses it. audiostream.c registers its
+			 * callbacks only after it configured the resamplers.
+			 * Use the rate the unit was configured with, not _rate: get_rate(), the set-rate methods or au_configure()
+			 * on another thread can store a new session rate in _rate between configure_audio_unit() and here.
+			 */
+			notify_filters_of_audio_unit_rate(self, (int)[self unit_rate]);
+		}
 	}
 	if (_audio_unit_state == MSAudioUnitStarted){
 		ms_message("check_audio_unit_is_up(): audio unit is started.");
@@ -957,10 +1023,12 @@ static bool_t au_reload_requested(MSSndCardManager *m);
 static void handle_sample_rate_change(int force){
 	AudioUnitHolder *au_holder = [AudioUnitHolder sharedInstance];
 	int rate = (int)[[AVAudioSession sharedInstance] sampleRate];
-	if (!force && rate == (int)[au_holder rate]) {
+	/* Compare with the rate the unit runs at when it is configured: _rate may already hold the new session rate. */
+	int current_rate = (int)[au_holder unit_rate];
+	if (!force && rate == current_rate) {
 		return;
 	}
-	if (!force) ms_message("MSAURead/MSAUWrite: AVAudioSession's sample rate has changed from %i to %i.", [au_holder rate], rate);
+	if (!force) ms_message("MSAURead/MSAUWrite: AVAudioSession's sample rate has changed from %i to %i.", current_rate, rate);
 	else ms_message("Updating sample rate since audio graph may be running.");
 	[au_holder setRate:rate];
 
@@ -970,15 +1038,7 @@ static void handle_sample_rate_change(int force){
 		[au_holder start_audio_unit:0];
 	}
 
-	if ([au_holder write_filter]) {
-		au_filter_write_data_t *ft=(au_filter_write_data_t*)[au_holder write_filter]->data;
-		ms_flow_controlled_bufferizer_set_samplerate(ft->bufferizer, rate);
-		ms_filter_notify_no_arg([au_holder write_filter], MS_FILTER_OUTPUT_FMT_CHANGED);
-	}
-	if ([au_holder read_filter]) {
-		ms_filter_notify_no_arg([au_holder read_filter], MS_FILTER_OUTPUT_FMT_CHANGED);
-	}
-
+	notify_filters_of_audio_unit_rate(au_holder, [au_holder audio_unit_state] == MSAudioUnitStarted ? (int)[au_holder unit_rate] : rate);
 }
 
 static void au_audio_route_changed(MSSndCard *obj) {
@@ -1300,7 +1360,7 @@ static void au_read_process(MSFilter *f){
 	while((m = getq(&d->rq)) != NULL){
 		ms_queue_put(f->outputs[0],m);
 	}
-	ms_ticker_synchronizer_update(d->ticker_synchronizer, d->read_samples, [au_holder rate]);
+	ms_ticker_synchronizer_update(d->ticker_synchronizer, d->read_samples, [au_holder unit_rate]);
 	ms_mutex_unlock(&d->mutex);
 	if (f->ticker->time % 3000 == 0 && [au_holder mic_enabled] ){
 		/* The purpose of this code is to detect when an AudioUnit becomes silent, which unfortunately happens randomly
@@ -1343,7 +1403,7 @@ static void au_write_preprocess(MSFilter *f){
 
 	[au_holder check_audio_unit_is_up];
 	/*configure our flow-control buffer*/
-	ms_flow_controlled_bufferizer_set_samplerate(d->bufferizer, [au_holder rate]);
+	ms_flow_controlled_bufferizer_set_samplerate(d->bufferizer, [au_holder unit_rate]);
 	ms_flow_controlled_bufferizer_set_nchannels(d->bufferizer, [au_holder nchannels]);
 	[au_holder setWrite_started:TRUE];
 }
@@ -1378,7 +1438,7 @@ static int read_set_rate(MSFilter *f, void *arg){
 	ms_debug("set_rate %d",proposed_rate);
 	/*The AudioSession must be configured before we decide of which sample rate we will use*/
 	[au_holder configure_audio_session];
-	if ((unsigned int)proposed_rate != [au_holder rate]){
+	if ((unsigned int)proposed_rate != [au_holder unit_rate]){
 		return -1;//only support 1 rate
 	} else {
 		return 0;
@@ -1391,7 +1451,7 @@ static int write_set_rate(MSFilter *f, void *arg){
 	ms_debug("set_rate %d",proposed_rate);
 	/*The AudioSession must be configured before we decide of which sample rate we will use*/
 	[au_holder configure_audio_session];
-	if ((unsigned int)proposed_rate != [au_holder rate]){
+	if ((unsigned int)proposed_rate != [au_holder unit_rate]){
 		return -1;//only support 1 rate
 	} else {
 		return 0;
@@ -1401,7 +1461,8 @@ static int write_set_rate(MSFilter *f, void *arg){
 static int get_rate(MSFilter *f, void *data){
 	AudioUnitHolder *au_holder = [AudioUnitHolder sharedInstance];
 	[au_holder configure_audio_session];
-	*(int*)data= [au_holder rate];
+	/* Once the unit is configured the filters run at its rate, even if _rate has since stored a new session rate. */
+	*(int*)data= [au_holder unit_rate];
 	return 0;
 }
 
@@ -1438,9 +1499,13 @@ static int mute_mic(MSFilter *f, void *data){
         ms_message("Enabling microphone input [%u] on non-running AudioUnit.", enableMic);
     } else {
 		 ms_message("Enabling microphone input [%u] on running AudioUnit, restarted required.", enableMic);
+		unsigned int previous_rate = [au_holder configured_rate];
 		[au_holder stop_audio_unit_with_param:TRUE];
         [au_holder configure_audio_unit];
-		[au_holder start_audio_unit:0];
+		/* configure_audio_unit() takes _rate, which can differ from the rate the unit had: then tell the filters. */
+		if ([au_holder start_audio_unit:0] && [au_holder configured_rate] != previous_rate) {
+			notify_filters_of_audio_unit_rate(au_holder, (int)[au_holder unit_rate]);
+		}
     }
 
     return 0;
