@@ -1272,8 +1272,8 @@ static void snd_card_device_create(int device_id,
 				ms_message("[OpenSLES] Duplicate card has Capture capability, adding to it the Playback capability");
 				duplicate->capabilities |= MS_SND_CARD_CAP_PLAYBACK;
 			}
-			ms_snd_card_unref(duplicate);
 		}
+		ms_snd_card_unref(duplicate);
 	}
 	ms_snd_card_unref(card);
 }

@@ -154,6 +154,9 @@ struct AAudioOutputContext {
 	MSWorkerThread *process_thread = nullptr;
 
 	MSSndCard *soundCard = nullptr;
+	// Owner of aaudio_context (card->data of the card the filter was created on). Kept referenced for the filter's
+	// lifetime: a device switch changes soundCard but keeps using this context.
+	MSSndCard *contextCard = nullptr;
 	MSFilter *mFilter = nullptr;
 	MSFlowControlledBufferizer buffer;
 	int32_t samplesPerFrame = 0;
@@ -197,6 +200,10 @@ static void android_snd_write_uninit(MSFilter *obj){
 		ms_message("[AAudio Player] Filter is being destroyed, releasing sound card ref");
 		ms_snd_card_unref(octx->soundCard);
 		octx->soundCard = nullptr;
+	}
+	if (octx->contextCard) {
+		ms_snd_card_unref(octx->contextCard);
+		octx->contextCard = nullptr;
 	}
 
 	delete octx;
@@ -686,6 +693,7 @@ MSFilter *android_snd_card_create_writer(MSSndCard *card) {
 	AAudioOutputContext *octx = static_cast<AAudioOutputContext*>(f->data);
 	octx->soundCard = ms_snd_card_ref(card);
 	ms_message("[AAudio Player] Created using device ID: %s (%i)", octx->soundCard->id, octx->soundCard->internal_id);
+	octx->contextCard = ms_snd_card_ref(card);
 	octx->setContext((AAudioContext*)card->data);
 	return f;
 }

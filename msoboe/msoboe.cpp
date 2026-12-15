@@ -208,7 +208,6 @@ static void android_snd_card_device_create(JNIEnv *env, jobject deviceInfo, Soun
 
 		// Take capabilities into account as the same device type may have different components with different capabilities and IDs
 		if (!ms_snd_card_is_card_duplicate(m, card, TRUE)) {
-			card = ms_snd_card_ref(card);
 			ms_snd_card_manager_prepend_card(m, card);
 			ms_message("[Oboe] Added card with ID: [%s], name: [%s], device ID: [%0d], type: [%s] and capabilities: [%0d]", card->id, card->name, card->internal_id, ms_snd_card_device_type_to_string(card->device_type), card->capabilities);
 		} else {
