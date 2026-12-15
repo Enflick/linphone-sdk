@@ -24,7 +24,7 @@
  * system does. The pause points are the holder's interacted_with_bluetooth_since_last_devices_reload getter (called
  * by the handler before it notifies) and a synchronous notify callback on the read filter.
  * Each case is meant to run in its own process: before the fix, cases A and B crash.
- * The "App owns route" / "Default" cases (CALL-2102) and the "Rate change" cases (CALL-2136) are described further down.
+ * The "App owns route" / "Default" cases (CALL-2102) and the rate cases (CALL-2136) are described further down.
  */
 
 #include "TargetConditionals.h"
@@ -885,7 +885,7 @@ typedef struct _RateFollowCtx {
 	std::atomic<int> notifications_off_tester_thread;
 } RateFollowCtx;
 
-enum { RfSampleRate, RfPreferredInput, RfOverride, RfCreateUnit, RfCheckUp, RfSetStalled, RfCount };
+enum { RfSampleRate, RfPreferredInput, RfOverride, RfCreateUnit, RfCheckUp, RfSetStalled, RfStartUnit, RfCount };
 static Method _rf_methods[RfCount];
 static IMP _rf_original_imps[RfCount];
 static IMP _rf_block_imps[RfCount];
@@ -912,6 +912,43 @@ static int holder_rate(void) {
 	id holder = audio_unit_holder();
 	if (!holder) return -1;
 	return (int)((unsigned int (*)(id, SEL))objc_msgSend)(holder, sel_registerName("rate"));
+}
+
+/* -1 if the holder has no configured_rate (msiounit.mm before review round 1 of CALL-2136). */
+static int holder_configured_rate(void) {
+	id holder = audio_unit_holder();
+	SEL sel = sel_registerName("configured_rate");
+	if (!holder || ![holder respondsToSelector:sel]) return -1;
+	return (int)((unsigned int (*)(id, SEL))objc_msgSend)(holder, sel);
+}
+
+static int holder_flag(const char *selName) {
+	id holder = audio_unit_holder();
+	if (!holder) return -1;
+	return (int)((bool_t(*)(id, SEL))objc_msgSend)(holder, sel_registerName(selName));
+}
+
+/*
+ * Case (f): when armed, the next start_audio_unit: (the unit is Configured) first moves the session rate to
+ * _mid_start_rate and, on another thread (joined before the start goes on), calls MS_FILTER_GET_SAMPLE_RATE on
+ * MSAURead: configure_audio_session() then stores the new session rate in _rate, as get_rate(), the set-rate methods or
+ * au_configure() (linphone_core_configure_audio_session()) can do from another thread.
+ */
+static std::atomic<bool> _mid_start_armed{false};
+static std::atomic<double> _mid_start_rate{0.0};
+static std::atomic<int> _mid_start_fired{0};
+static std::atomic<int> _mid_start_state_seen{-1};
+static std::atomic<int> _mid_start_get_rate{0};
+static std::atomic<int> _mid_start_holder_rate{0};
+static MSFilter *_mid_start_read = NULL;
+
+static void *get_rate_on_another_thread(void *ud) {
+	MSFilter *read = (MSFilter *)ud;
+	int rate = 0;
+	_mid_start_state_seen = audio_unit_state();
+	ms_filter_call_method(read, MS_FILTER_GET_SAMPLE_RATE, &rate);
+	_mid_start_get_rate = rate;
+	return NULL;
 }
 
 static void install_rate_seam(void) {
@@ -955,9 +992,27 @@ static void install_rate_seam(void) {
 	  }
 	  ((void (*)(id, SEL, bool_t))_rf_original_imps[RfSetStalled])(self_, sel_registerName("setStalled:"), stalled);
 	});
+	_mid_start_armed = false;
+	_mid_start_fired = 0;
+	rf_swizzle(RfStartUnit, holder, "start_audio_unit:", ^bool_t(id self_, uint64_t time) {
+	  bool armed = true;
+	  if (_mid_start_armed.compare_exchange_strong(armed, false)) {
+		  _fake_rate = _mid_start_rate.load();
+		  pthread_t thread;
+		  if (pthread_create(&thread, NULL, get_rate_on_another_thread, _mid_start_read) == 0) {
+			  pthread_join(thread, NULL);
+			  _mid_start_fired++;
+		  }
+		  _mid_start_holder_rate = holder_rate();
+	  }
+	  return ((bool_t(*)(id, SEL, uint64_t))_rf_original_imps[RfStartUnit])(self_, sel_registerName("start_audio_unit:"),
+	                                                                        time);
+	});
 }
 
 static void remove_rate_seam(void) {
+	_mid_start_armed = false;
+	_mid_start_read = NULL;
 	for (int i = 0; i < RfCount; i++) {
 		if (_rf_methods[i] && _rf_original_imps[i]) method_setImplementation(_rf_methods[i], _rf_original_imps[i]);
 		if (_rf_block_imps[i]) imp_removeBlock(_rf_block_imps[i]);
@@ -1042,8 +1097,9 @@ static int bufferizer_rate(MSFilter *write) {
 	return rate;
 }
 
-/* The audio unit is started, and the filters are at its rate (expected, the faked session rate). */
-static void check_filters_follow_unit(RateFollowCtx *ctx, int expected, const char *when) {
+/* The audio unit is started, and the filters are at its rate (expected). expected_holder_rate is the holder's _rate,
+ * the last session rate stored; it differs from expected only in case (f). */
+static void check_filters_follow_unit_at(RateFollowCtx *ctx, int expected, int expected_holder_rate, const char *when) {
 	int read_rate = 0, write_rate = 0;
 	BC_ASSERT_EQUAL(audio_unit_state(), MSAudioUnitStartedState, int, "%d");
 	/* configure_audio_session() returns at once on a started unit, so these do not store _rate again. */
@@ -1056,17 +1112,20 @@ static void check_filters_follow_unit(RateFollowCtx *ctx, int expected, const ch
 	int buf_rate = bufferizer_rate(ctx->write);
 	int read_out = resample_block(ctx->read_rs, expected / 100);  /* 10 ms at the unit rate */
 	int write_out = resample_block(ctx->write_rs, kCodecRate / 100); /* 10 ms at the codec rate */
-	ms_message(RC_LOG "%s: expected %i; MSAURead %i, MSAUWrite %i, holder %i, unit stream format %.0f/%.0f, bufferizer "
-	                  "%i; read resampler %i -> %i samples (expected %i), write resampler %i -> %i samples (expected %i); "
-	                  "notifications read=%i write=%i, rate seen read=%i write=%i",
-	           when, expected, read_rate, write_rate, holder_rate(), unit_in_rate, unit_out_rate, buf_rate,
+	int configured_rate = holder_configured_rate();
+	ms_message(RC_LOG "%s: expected %i; MSAURead %i, MSAUWrite %i, holder %i, configured %i, unit stream format %.0f/%.0f, "
+	                  "bufferizer %i; read resampler %i -> %i samples (expected %i), write resampler %i -> %i samples "
+	                  "(expected %i); notifications read=%i write=%i, rate seen read=%i write=%i",
+	           when, expected, read_rate, write_rate, holder_rate(), configured_rate, unit_in_rate, unit_out_rate, buf_rate,
 	           expected / 100, read_out, kCodecRate / 100, kCodecRate / 100, write_out, expected / 100,
 	           ctx->read_notifications.load(), ctx->write_notifications.load(), ctx->read_rate_seen.load(),
 	           ctx->write_rate_seen.load());
 	/* (1) the AU filters, the holder and the audio unit agree with the session rate */
 	BC_ASSERT_EQUAL(read_rate, expected, int, "%d");
 	BC_ASSERT_EQUAL(write_rate, expected, int, "%d");
-	BC_ASSERT_EQUAL(holder_rate(), expected, int, "%d");
+	BC_ASSERT_EQUAL(holder_rate(), expected_holder_rate, int, "%d");
+	/* the rate configure_audio_unit() set, when this msiounit.mm records it */
+	if (configured_rate >= 0) BC_ASSERT_EQUAL(configured_rate, expected, int, "%d");
 	BC_ASSERT_EQUAL((int)unit_in_rate, expected, int, "%d");
 	BC_ASSERT_EQUAL((int)unit_out_rate, expected, int, "%d");
 	/* (2) the real resamplers convert between the unit rate and the codec rate (a passthrough gives the input length) */
@@ -1076,16 +1135,22 @@ static void check_filters_follow_unit(RateFollowCtx *ctx, int expected, const ch
 	BC_ASSERT_EQUAL(buf_rate, expected, int, "%d");
 }
 
-/* Default AU card (non-CallKit), the switch, both AU filters, and the "resampler setup" at initial_rate, then the
- * callbacks, in audiostream.c's order. */
-static bool_t rate_follow_setup(RateFollowCtx *ctx, bool_t app_owns_route, int initial_rate) {
+static void check_filters_follow_unit(RateFollowCtx *ctx, int expected, const char *when) {
+	check_filters_follow_unit_at(ctx, expected, expected, when);
+}
+
+/* Default AU card (CallKit mode or not), the switch, both AU filters, and the "resampler setup" at initial_rate, then
+ * the callbacks, in audiostream.c's order. In CallKit mode the session is notified as activated first (on the simulator,
+ * au_callkit_enabled() already marks it activated). */
+static bool_t rate_follow_setup(RateFollowCtx *ctx, bool_t app_owns_route, int initial_rate, bool_t callkit) {
 	_fake_rate = (double)initial_rate;
 	_rf_preferred_input_calls = 0;
 	_rf_override_calls = 0;
 	ctx->card = find_default_au_card();
 	BC_ASSERT_PTR_NOT_NULL(ctx->card);
 	if (!ctx->card) return FALSE;
-	ms_snd_card_app_notifies_activation(ctx->card, FALSE);
+	ms_snd_card_app_notifies_activation(ctx->card, callkit);
+	BC_ASSERT_EQUAL(holder_flag("callkit_enabled"), callkit ? 1 : 0, int, "%d");
 	ms_snd_card_set_app_owns_audio_route(ctx->card, app_owns_route);
 	if (app_owns_route) {
 		BC_ASSERT_EQUAL(holder_app_owns_audio_route(), 1, int, "%d");
@@ -1093,6 +1158,12 @@ static bool_t rate_follow_setup(RateFollowCtx *ctx, bool_t app_owns_route, int i
 		BC_ASSERT_NOT_EQUAL(holder_app_owns_audio_route(), 1, int, "%d");
 	}
 	BC_ASSERT_EQUAL(audio_unit_state(), 0, int, "%d"); /* MSAudioUnitNotCreated */
+	if (callkit) {
+		/* No unit yet: au_audio_session_activated() only records it. */
+		ms_snd_card_notify_audio_session_activated(ctx->card, TRUE);
+		BC_ASSERT_EQUAL(holder_flag("audio_session_activated"), 1, int, "%d");
+		BC_ASSERT_EQUAL(audio_unit_state(), 0, int, "%d");
+	}
 	ctx->read = ms_snd_card_create_reader(ctx->card);
 	ctx->write = ms_snd_card_create_writer(ctx->card);
 	ctx->read_rs = ms_factory_create_filter(_factory, MS_RESAMPLE_ID);
@@ -1107,20 +1178,20 @@ static bool_t rate_follow_setup(RateFollowCtx *ctx, bool_t app_owns_route, int i
 	BC_ASSERT_EQUAL(configure_resampler_from(ctx, ctx->write), initial_rate, int, "%d");
 	ms_filter_add_notify_callback(ctx->read, on_rate_follow_notify, ctx, TRUE);
 	ms_filter_add_notify_callback(ctx->write, on_rate_follow_notify, ctx, TRUE);
-	ms_message(RC_LOG "rate follow setup (app owns route=%i): resamplers set up at %i", (int)app_owns_route,
-	           initial_rate);
+	ms_message(RC_LOG "rate follow setup (app owns route=%i, CallKit=%i): resamplers set up at %i", (int)app_owns_route,
+	           (int)callkit, initial_rate);
 	return TRUE;
 }
 
 /* preprocess runs check_audio_unit_is_up() on this thread, inside ms_ticker_attach(). */
-static void rate_follow_attach(RateFollowCtx *ctx) {
+static void rate_follow_attach(RateFollowCtx *ctx, bool_t wait_started) {
 	ms_filter_link(ctx->read, 0, ctx->write, 0);
 	MSTickerParams params;
 	params.name = "IOUnit rate follow MSTicker";
 	params.prio = MS_TICKER_PRIO_NORMAL;
 	ctx->ticker = ms_ticker_new_with_params(&params);
 	ms_ticker_attach(ctx->ticker, ctx->read);
-	for (int i = 0; i < 60 && audio_unit_state() != MSAudioUnitStartedState; i++) {
+	for (int i = 0; wait_started && i < 60 && audio_unit_state() != MSAudioUnitStartedState; i++) {
 		ms_usleep(50000);
 	}
 	ms_message(RC_LOG "audio unit state after attach: %i", audio_unit_state());
@@ -1152,11 +1223,11 @@ static void rate_follow_teardown(RateFollowCtx *ctx, bool_t app_owns_route) {
 /* (a) The session rate changes after the resampler setup and before the audio unit is created. */
 static void rate_change_before_unit_creation(bool_t app_owns_route) {
 	RateFollowCtx *ctx = new RateFollowCtx();
-	if (rate_follow_setup(ctx, app_owns_route, 16000)) {
+	if (rate_follow_setup(ctx, app_owns_route, 16000, FALSE)) {
 		int created = _units_created.load();
 		int stalls = _stalls_detected.load();
 		_fake_rate = 48000.0;
-		rate_follow_attach(ctx);
+		rate_follow_attach(ctx, TRUE);
 		check_filters_follow_unit(ctx, 48000, "(a) after the unit started");
 		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
 		BC_ASSERT_EQUAL(_stalls_detected.load() - stalls, 0, int, "%d");
@@ -1173,9 +1244,9 @@ static void rate_change_before_unit_creation(bool_t app_owns_route) {
 /* (b) The session rate changes when au_read_process's stall detector restarts the audio unit (ticker thread). */
 static void rate_change_on_stalled_unit_restart(bool_t app_owns_route) {
 	RateFollowCtx *ctx = new RateFollowCtx();
-	if (rate_follow_setup(ctx, app_owns_route, 16000)) {
+	if (rate_follow_setup(ctx, app_owns_route, 16000, FALSE)) {
 		int stalls = _stalls_detected.load();
-		rate_follow_attach(ctx);
+		rate_follow_attach(ctx, TRUE);
 		check_filters_follow_unit(ctx, 16000, "(b) before the stall");
 		/* Past the detector's first two checks (ticker time 0 and 3000 ms): the unit delivers samples, so it does not
 		 * fire on its own; the stall below is the one we cause. */
@@ -1217,10 +1288,10 @@ static void rate_change_on_stalled_unit_restart(bool_t app_owns_route) {
 /* (c) The session rate does not change: the filters stay right and the unit is created once. */
 static void no_rate_change(bool_t app_owns_route) {
 	RateFollowCtx *ctx = new RateFollowCtx();
-	if (rate_follow_setup(ctx, app_owns_route, 48000)) {
+	if (rate_follow_setup(ctx, app_owns_route, 48000, FALSE)) {
 		int created = _units_created.load();
 		int stalls = _stalls_detected.load();
-		rate_follow_attach(ctx);
+		rate_follow_attach(ctx, TRUE);
 		AudioUnit first = holder_audio_unit();
 		check_filters_follow_unit(ctx, 48000, "(c) after the unit started");
 		ms_usleep(300000);
@@ -1230,6 +1301,147 @@ static void no_rate_change(bool_t app_owns_route) {
 		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
 		BC_ASSERT_EQUAL(_stalls_detected.load() - stalls, 0, int, "%d");
 	}
+	rate_follow_teardown(ctx, app_owns_route);
+	delete ctx;
+}
+
+/* CallKit mode off again, as the other cases expect: the session is notified as deactivated, then the app no longer
+ * notifies activation (the holder then always considers the session activated). */
+static void rate_follow_callkit_cleanup(RateFollowCtx *ctx) {
+	if (!ctx->card) return;
+	ms_snd_card_notify_audio_session_activated(ctx->card, FALSE);
+	BC_ASSERT_EQUAL(holder_flag("audio_session_activated"), 0, int, "%d");
+	ms_snd_card_app_notifies_activation(ctx->card, FALSE);
+	BC_ASSERT_EQUAL(holder_flag("callkit_enabled"), 0, int, "%d");
+	BC_ASSERT_EQUAL(holder_flag("audio_session_activated"), 1, int, "%d");
+	BC_ASSERT_EQUAL(audio_unit_state(), 0, int, "%d");
+}
+
+/* (d) CallKit activates the session again at a new rate while the unit runs: au_audio_session_activated() takes the
+ * "already activated" path (recreate_audio_unit), then handle_sample_rate_change() on the new Created unit (bufferizer
+ * only) and check_audio_unit_is_up(), which configures and starts it at the new rate and notifies once. */
+static void session_activated_again_at_new_rate(bool_t app_owns_route) {
+	RateFollowCtx *ctx = new RateFollowCtx();
+	if (rate_follow_setup(ctx, app_owns_route, 16000, TRUE)) {
+		int created = _units_created.load();
+		int stalls = _stalls_detected.load();
+		rate_follow_attach(ctx, TRUE);
+		check_filters_follow_unit(ctx, 16000, "(d) after the unit started");
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 1, int, "%d");
+		AudioUnit before = holder_audio_unit();
+		created = _units_created.load();
+		int checks = _check_up_done.load();
+		_fake_rate = 48000.0;
+		ms_snd_card_notify_audio_session_activated(ctx->card, TRUE);
+		ms_message(RC_LOG "(d) session activated again at 48000: units created %i, check_audio_unit_is_up done %i, unit %p "
+		                  "-> %p, state %i",
+		           _units_created.load() - created, _check_up_done.load() - checks, before, holder_audio_unit(),
+		           audio_unit_state());
+		/* A new unit, started by check_audio_unit_is_up() on this thread. */
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(_check_up_done.load() - checks, 1, int, "%d");
+		check_filters_follow_unit(ctx, 48000, "(d) after the session was activated again");
+		/* One more per filter, at the start: handle_sample_rate_change() ran on a Created unit and did not notify. */
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 2, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 2, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->notifications_off_tester_thread.load(), 0, int, "%d");
+		BC_ASSERT_EQUAL(_stalls_detected.load() - stalls, 0, int, "%d");
+	}
+	rate_follow_teardown(ctx, app_owns_route);
+	rate_follow_callkit_cleanup(ctx);
+	delete ctx;
+}
+
+/* (e) The rate changes on a route change before the unit starts (CallKit has not activated the session yet), then
+ * CallKit activates it: handle_sample_rate_change() on the Created unit only sets the bufferizer, and the filters are
+ * told once, when check_audio_unit_is_up() starts the unit. */
+static void rate_change_on_route_change_before_start(bool_t app_owns_route) {
+	RateFollowCtx *ctx = new RateFollowCtx();
+	if (rate_follow_setup(ctx, app_owns_route, 16000, TRUE)) {
+		int created = _units_created.load();
+		int stalls = _stalls_detected.load();
+		/* No unit yet, so not zombified: the holder only records it. */
+		ms_snd_card_notify_audio_session_activated(ctx->card, FALSE);
+		BC_ASSERT_EQUAL(holder_flag("audio_session_activated"), 0, int, "%d");
+		BC_ASSERT_EQUAL(holder_flag("zombified"), 0, int, "%d");
+		rate_follow_attach(ctx, FALSE);
+		/* Created, not configured: the session is not activated. */
+		BC_ASSERT_EQUAL(audio_unit_state(), 1, int, "%d");
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(bufferizer_rate(ctx->write), 16000, int, "%d");
+		_fake_rate = 48000.0;
+		ms_snd_card_notify_audio_route_changed(ctx->card);
+		int buf_rate = bufferizer_rate(ctx->write);
+		ms_message(RC_LOG "(e) route change at 48000 before the start: state %i, holder %i, configured %i, bufferizer %i, "
+		                  "notifications read=%i write=%i",
+		           audio_unit_state(), holder_rate(), holder_configured_rate(), buf_rate, ctx->read_notifications.load(),
+		           ctx->write_notifications.load());
+		BC_ASSERT_EQUAL(audio_unit_state(), 1, int, "%d");
+		BC_ASSERT_EQUAL(holder_rate(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(buf_rate, 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 0, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 0, int, "%d");
+		ms_snd_card_notify_audio_session_activated(ctx->card, TRUE);
+		check_filters_follow_unit(ctx, 48000, "(e) after CallKit activated the session");
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->notifications_off_tester_thread.load(), 0, int, "%d");
+		BC_ASSERT_EQUAL(_stalls_detected.load() - stalls, 0, int, "%d");
+	}
+	rate_follow_teardown(ctx, app_owns_route);
+	rate_follow_callkit_cleanup(ctx);
+	delete ctx;
+}
+
+/* (f) Another thread stores a new session rate in _rate after configure_audio_unit() and before the unit starts. The
+ * unit runs at the rate it was configured with, so the filters must stay at it; the next route change then sees the
+ * difference and rebuilds the unit at the new rate. */
+static void rate_change_between_unit_configuration_and_start(bool_t app_owns_route) {
+	RateFollowCtx *ctx = new RateFollowCtx();
+	if (rate_follow_setup(ctx, app_owns_route, 16000, FALSE)) {
+		int created = _units_created.load();
+		int stalls = _stalls_detected.load();
+		_mid_start_read = ctx->read;
+		_mid_start_rate = 48000.0;
+		_mid_start_fired = 0;
+		_mid_start_state_seen = -1;
+		_mid_start_armed = true;
+		rate_follow_attach(ctx, TRUE);
+		_mid_start_armed = false;
+		ms_message(RC_LOG "(f) seam: fired %i, state seen on the other thread %i, its GET %i, holder rate before the start %i",
+		           _mid_start_fired.load(), _mid_start_state_seen.load(), _mid_start_get_rate.load(),
+		           _mid_start_holder_rate.load());
+		/* The race happened: the other thread ran while the unit was Configured and stored 48000 in _rate. */
+		BC_ASSERT_EQUAL(_mid_start_fired.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(_mid_start_state_seen.load(), 2, int, "%d"); /* MSAudioUnitConfigured */
+		BC_ASSERT_EQUAL(_mid_start_holder_rate.load(), 48000, int, "%d");
+		check_filters_follow_unit_at(ctx, 16000, 48000, "(f) after the unit started");
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_rate_seen.load(), 16000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_rate_seen.load(), 16000, int, "%d");
+		/* The next route change: the session rate (48000) differs from the unit's, so the unit is rebuilt at 48000. */
+		created = _units_created.load();
+		ms_snd_card_notify_audio_route_changed(ctx->card);
+		check_filters_follow_unit(ctx, 48000, "(f) after the route change");
+		BC_ASSERT_EQUAL(_units_created.load() - created, 1, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_notifications.load(), 2, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_notifications.load(), 2, int, "%d");
+		BC_ASSERT_EQUAL(ctx->read_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->write_rate_seen.load(), 48000, int, "%d");
+		BC_ASSERT_EQUAL(ctx->notifications_off_tester_thread.load(), 0, int, "%d");
+		BC_ASSERT_EQUAL(_stalls_detected.load() - stalls, 0, int, "%d");
+	}
+	_mid_start_armed = false;
+	_mid_start_read = NULL;
 	rate_follow_teardown(ctx, app_owns_route);
 	delete ctx;
 }
@@ -1256,6 +1468,18 @@ static void no_rate_change_filters_stay_right(void) {
 	run_rate_follow_case(no_rate_change);
 }
 
+static void session_activated_again_at_new_rate_while_unit_runs(void) {
+	run_rate_follow_case(session_activated_again_at_new_rate);
+}
+
+static void rate_change_on_route_change_before_unit_starts(void) {
+	run_rate_follow_case(rate_change_on_route_change_before_start);
+}
+
+static void session_rate_changes_between_unit_configuration_and_start(void) {
+	run_rate_follow_case(rate_change_between_unit_configuration_and_start);
+}
+
 static test_t iounit_route_change_tests[] = {
     TEST_NO_TAG("Route change during teardown (null filter)", route_change_during_teardown_null_filter),
     TEST_NO_TAG("Teardown while the notification is being delivered", teardown_while_notification_delivered),
@@ -1268,7 +1492,12 @@ static test_t iounit_route_change_tests[] = {
     TEST_NO_TAG("Rate change between resampler setup and audio unit creation",
                 rate_change_between_resampler_setup_and_unit_creation),
     TEST_NO_TAG("Rate change when a stalled audio unit restarts", rate_change_when_stalled_unit_restarts),
-    TEST_NO_TAG("No rate change: filters stay right and the unit is not rebuilt", no_rate_change_filters_stay_right)};
+    TEST_NO_TAG("No rate change: filters stay right and the unit is not rebuilt", no_rate_change_filters_stay_right),
+    TEST_NO_TAG("Session activated again at a new rate while the unit runs",
+                session_activated_again_at_new_rate_while_unit_runs),
+    TEST_NO_TAG("Rate change on a route change before the unit starts", rate_change_on_route_change_before_unit_starts),
+    TEST_NO_TAG("Session rate changes between unit configuration and start",
+                session_rate_changes_between_unit_configuration_and_start)};
 
 test_suite_t iounit_route_change_test_suite = {"IOUnit route change",
                                                route_change_before_all,
