@@ -33,6 +33,7 @@ struct OboeInputContext {
 		mAvSkew = 0;
 		sessionId = oboe::SessionId::None;
 		soundCard = NULL;
+		contextCard = NULL;
 		aec = NULL;
 		aecEnabled = true;
 		voiceRecognitionMode = false;
@@ -51,6 +52,9 @@ struct OboeInputContext {
 	}
 	
 	OboeContext *oboeContext;
+	// Owner of oboeContext (card->data of the card the filter was created on). Kept referenced for the filter's
+	// lifetime: a device switch changes soundCard but keeps using this context.
+	MSSndCard *contextCard;
 	OboeInputCallback *oboeCallback;
 	std::shared_ptr<oboe::AudioStream> stream;
 	ms_mutex_t streamMutex;
@@ -364,6 +368,10 @@ static void android_snd_read_uninit(MSFilter *obj) {
 		ms_snd_card_unref(ictx->soundCard);
 		ictx->soundCard = NULL;
 	}
+	if (ictx->contextCard) {
+		ms_snd_card_unref(ictx->contextCard);
+		ictx->contextCard = NULL;
+	}
 	delete ictx;
 }
 
@@ -494,6 +502,7 @@ MSFilter *android_snd_card_create_reader(MSSndCard *card) {
 	OboeInputContext *ictx = static_cast<OboeInputContext*>(f->data);
 	ictx->soundCard = ms_snd_card_ref(card);
 	ms_message("[Oboe Recorder] Created using device ID: %s (%i)", ictx->soundCard->id, ictx->soundCard->internal_id);
+	ictx->contextCard = ms_snd_card_ref(card);
 	ictx->setContext((OboeContext*)card->data);
 	return f;
 }
