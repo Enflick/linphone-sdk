@@ -59,6 +59,9 @@ struct AAudioInputContext {
 	ms_mutex_t mutex;
 	MSTickerSynchronizer *mTickerSynchronizer = nullptr;
 	MSSndCard *soundCard = nullptr;
+	// Owner of aaudio_context (card->data of the card the filter was created on). Kept referenced for the filter's
+	// lifetime: a device switch changes soundCard but keeps using this context.
+	MSSndCard *contextCard = nullptr;
 	int deviceId = -1;
 	MSFilter *mFilter = nullptr;
 	int sample_rate = 0;
@@ -405,6 +408,10 @@ static void android_snd_read_uninit(MSFilter *obj) {
 		ms_snd_card_unref(ictx->soundCard);
 		ictx->soundCard = nullptr;
 	}
+	if (ictx->contextCard) {
+		ms_snd_card_unref(ictx->contextCard);
+		ictx->contextCard = nullptr;
+	}
 
 	delete ictx;
 }
@@ -651,6 +658,7 @@ MSFilter *android_snd_card_create_reader(MSSndCard *card) {
 	ictx->soundCard = ms_snd_card_ref(card);
 	ictx->deviceId = ictx->soundCard->internal_id;
 	ms_message("[AAudio Recorder] Created using device ID: %s (%i)", ictx->soundCard->id, ictx->deviceId);
+	ictx->contextCard = ms_snd_card_ref(card);
 	ictx->setContext((AAudioContext*)card->data);
 	return f;
 }
