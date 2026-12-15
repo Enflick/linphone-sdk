@@ -35,6 +35,7 @@ add_httplib()
 set(SOURCE_FILES_C
 	auth_helper_tester.c
 	belle_generic_uri_tester.c
+	belle_sip_call_repair_tester.c
 	belle_sdp_tester.c
 	belle_sip_core_tester.c
 	belle_sip_dialog_tester.c

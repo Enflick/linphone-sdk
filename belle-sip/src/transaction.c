@@ -120,6 +120,18 @@ static int client_transaction_on_call_repair_timer(belle_sip_transaction_t *t) {
 	return BELLE_SIP_STOP;
 }
 
+/* The INVITE server transaction got a working channel again after a channel error: the call is repaired, so the
+ * call-repair timer must not answer 503 anymore. If this channel fails too, transaction_handle_channel_error() starts a
+ * new one.*/
+static void server_transaction_on_channel_recovered(belle_sip_transaction_t *t, belle_sip_channel_t *chan) {
+	if (BELLE_SIP_OBJECT_IS_INSTANCE_OF(t, belle_sip_ist_t) && t->call_repair_timer) {
+		belle_sip_message("Transaction [%p]: channel [%p] is ready, stopping call-repair timer.", t, chan);
+		belle_sip_transaction_stop_timer(t, t->call_repair_timer);
+		belle_sip_object_unref(t->call_repair_timer);
+		t->call_repair_timer = NULL;
+	}
+}
+
 static void transaction_handle_channel_error(belle_sip_transaction_t *t, belle_sip_channel_t *chan) {
 	belle_sip_io_error_event_t ev;
 	belle_sip_transaction_state_t tr_state = belle_sip_transaction_get_state((belle_sip_transaction_t *)t);
@@ -184,7 +196,7 @@ on_channel_state_changed(belle_sip_channel_listener_t *l, belle_sip_channel_t *c
 			    BELLE_SIP_OBJECT_IS_INSTANCE_OF(t, belle_sip_client_transaction_t)) {
 				belle_sip_client_transaction_t *ct = (belle_sip_client_transaction_t *)t;
 				BELLE_SIP_OBJECT_VPTR(ct, belle_sip_client_transaction_t)->send_request(ct);
-			}
+			} else server_transaction_on_channel_recovered(t, chan);
 			break;
 		case BELLE_SIP_CHANNEL_DISCONNECTED:
 		case BELLE_SIP_CHANNEL_ERROR:
@@ -372,6 +384,9 @@ static int belle_sip_server_transaction_check_channel(belle_sip_server_transacti
 		}
 		belle_sip_object_ref(base->channel);
 		belle_sip_channel_add_listener(base->channel, BELLE_SIP_CHANNEL_LISTENER(t));
+		/* An already connected channel won't notify the READY state again.*/
+		if (belle_sip_channel_get_state(base->channel) == BELLE_SIP_CHANNEL_READY)
+			server_transaction_on_channel_recovered(base, base->channel);
 	}
 	return 0;
 }

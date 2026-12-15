@@ -105,6 +105,9 @@ void belle_sip_tester_init(void (*ftester_printf)(int level, const char *fmt, va
 	bc_tester_add_suite(&belle_sip_register_test_suite);
 	bc_tester_add_suite(&dialog_test_suite);
 	bc_tester_add_suite(&refresher_test_suite);
+#ifndef _WIN32
+	bc_tester_add_suite(&call_repair_test_suite);
+#endif
 	bc_tester_add_suite(&http_test_suite);
 	bc_tester_add_suite(&object_test_suite);
 

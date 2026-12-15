@@ -50,6 +50,7 @@ extern test_suite_t authentication_helper_test_suite;
 extern test_suite_t belle_sip_register_test_suite;
 extern test_suite_t dialog_test_suite;
 extern test_suite_t refresher_test_suite;
+extern test_suite_t call_repair_test_suite;
 extern test_suite_t http_test_suite;
 extern test_suite_t object_test_suite;
 extern char *belle_sip_tester_all_leaks_buffer;
