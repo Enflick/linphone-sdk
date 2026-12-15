@@ -1017,6 +1017,23 @@ belle_sip_stack_t *belle_sip_provider_get_sip_stack(belle_sip_provider_t *p) {
 	return p->stack;
 }
 
+/* Same lookup as belle_sip_provider_get_channel(), without creating a channel nor re-resolving the found one.*/
+belle_sip_channel_t *belle_sip_provider_find_channel(belle_sip_provider_t *p, const belle_sip_hop_t *hop) {
+	belle_sip_list_t *l;
+	belle_sip_listening_point_t *lp;
+	belle_sip_channel_t *chan;
+
+	if (hop->transport == NULL) return NULL;
+	for (l = p->lps; l != NULL; l = l->next) {
+		lp = (belle_sip_listening_point_t *)l->data;
+		if (strcasecmp(belle_sip_listening_point_get_transport(lp), hop->transport) == 0) {
+			chan = belle_sip_listening_point_get_channel(lp, hop);
+			if (chan) return chan;
+		}
+	}
+	return NULL;
+}
+
 belle_sip_channel_t *belle_sip_provider_get_channel(belle_sip_provider_t *p, const belle_sip_hop_t *hop) {
 	belle_sip_list_t *l;
 	belle_sip_listening_point_t *candidate = NULL, *lp;
