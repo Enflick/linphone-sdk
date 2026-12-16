@@ -390,6 +390,467 @@ end:
 	linphone_core_manager_destroy(pauline);
 }
 
+/* Waits until the callee's call runs on another op than old_op, i.e. MediaSessionPrivate::replaceOp moved it. */
+static bool_t wait_for_ringing_call_moved(LinphoneCoreManager *caller,
+                                          LinphoneCoreManager *callee,
+                                          LinphoneCall *callee_call,
+                                          const SalOp *old_op) {
+	MSTimeSpec start;
+	liblinphone_tester_clock_start(&start);
+	while (linphone_call_get_op_as_sal_op(callee_call) == old_op && !liblinphone_tester_clock_elapsed(&start, 10000)) {
+		wait_for_until(caller->lc, callee->lc, NULL, 0, 20);
+	}
+	return linphone_call_get_op_as_sal_op(callee_call) != old_op;
+}
+
+/* The callee's network goes down and up while its call rings. The proxy forks the pending INVITE (same Call-ID) to the
+ * callee's new registration and the callee moves its broken call to it (CorePrivate::inviteReplacesABrokenCall ->
+ * MediaSessionPrivate::replaceOp). Returns TRUE once the callee's call runs on a new op, i.e. the move happened. */
+static bool_t move_ringing_call_by_callee_network_switch(LinphoneCoreManager *caller,
+                                                         LinphoneCoreManager *callee,
+                                                         LinphoneCall *callee_call) {
+	const SalOp *old_op = linphone_call_get_op_as_sal_op(callee_call);
+	int reachable_false = callee->stat.number_of_NetworkReachableFalse;
+	int reachable_true = callee->stat.number_of_NetworkReachableTrue;
+
+	linphone_core_set_network_reachable(callee->lc, FALSE);
+	wait_for(caller->lc, callee->lc, &callee->stat.number_of_NetworkReachableFalse, reachable_false + 1);
+	linphone_core_set_network_reachable(callee->lc, TRUE);
+	wait_for(caller->lc, callee->lc, &callee->stat.number_of_NetworkReachableTrue, reachable_true + 1);
+	return wait_for_ringing_call_moved(caller, callee, callee_call, old_op);
+}
+
+/* The caller's network goes down and up while the call rings. The caller repairs its call with a new INVITE carrying
+ * Replaces, built from a new local media description (CallSessionPrivate::repairByNewInvite), and the callee moves its
+ * ringing call to it (CorePrivate::inviteReplacesABrokenCall -> MediaSessionPrivate::replaceOp). With ICE, the caller's
+ * ICE session is reset first, as liblinphone does when it repairs an answered call
+ * (MediaSessionPrivate::reinviteToRecoverFromConnectionLoss): the new INVITE then carries new ICE credentials and newly
+ * gathered candidates. Returns TRUE once the callee's call runs on a new op. */
+static bool_t move_ringing_call_by_caller_network_switch(LinphoneCoreManager *caller,
+                                                         LinphoneCoreManager *callee,
+                                                         LinphoneCall *caller_call,
+                                                         LinphoneCall *callee_call) {
+	const SalOp *old_op = linphone_call_get_op_as_sal_op(callee_call);
+	int reachable_false = caller->stat.number_of_NetworkReachableFalse;
+	int reachable_true = caller->stat.number_of_NetworkReachableTrue;
+	int progress = caller->stat.number_of_LinphoneCallOutgoingProgress;
+	IceSession *caller_ice = linphone_call_get_ice_session(caller_call);
+
+	if (caller_ice) ice_session_reset(caller_ice, IR_Controlling);
+	linphone_core_set_network_reachable(caller->lc, FALSE);
+	wait_for(caller->lc, callee->lc, &caller->stat.number_of_NetworkReachableFalse, reachable_false + 1);
+	linphone_core_set_network_reachable(caller->lc, TRUE);
+	wait_for(caller->lc, callee->lc, &caller->stat.number_of_NetworkReachableTrue, reachable_true + 1);
+	/* The new INVITE with Replaces */
+	if (!BC_ASSERT_TRUE(
+	        wait_for(caller->lc, callee->lc, &caller->stat.number_of_LinphoneCallOutgoingProgress, progress + 1)))
+		return FALSE;
+	return wait_for_ringing_call_moved(caller, callee, callee_call, old_op);
+}
+
+static void enable_ice(LinphoneCoreManager *mgr) {
+	linphone_core_set_firewall_policy(mgr->lc, LinphonePolicyUseIce);
+	linphone_core_manager_wait_for_stun_resolution(mgr);
+}
+
+/* The callee's ICE session never started its connectivity checks: ice_session_start_connectivity_checks() (the only
+ * writer of connectivity_checks_start_ts, -1 until then) was not called, the audio check list has no candidate pair,
+ * no STUN transaction and does not process checks. Its remote credentials are still the expected ones (those of the
+ * INVITE seen at IncomingReceived). */
+static void check_ringing_call_has_no_ice_checks(LinphoneCall *call, const char *remote_ufrag, const char *remote_pwd) {
+	IceSession *ice = linphone_call_get_ice_session(call);
+	IceCheckList *cl;
+	if (!BC_ASSERT_PTR_NOT_NULL(ice)) return;
+	BC_ASSERT_EQUAL((long long)ice->connectivity_checks_start_ts.tv_sec, -1LL, long long, "%lld");
+	cl = ice_session_check_list(ice, 0);
+	if (!BC_ASSERT_PTR_NOT_NULL(cl)) return;
+	BC_ASSERT_FALSE(cl->connectivity_checks_running);
+	BC_ASSERT_PTR_NULL(cl->pairs);
+	BC_ASSERT_PTR_NULL(cl->check_list);
+	BC_ASSERT_PTR_NULL(cl->valid_list);
+	BC_ASSERT_PTR_NULL(cl->transaction_list);
+	BC_ASSERT_STRING_EQUAL(ice_check_list_remote_ufrag(cl), remote_ufrag);
+	BC_ASSERT_STRING_EQUAL(ice_check_list_remote_pwd(cl), remote_pwd);
+}
+
+/* A moved call that still rings has not started its audio stream and has sent no RTP; with ICE, no connectivity check
+ * runs either. */
+static void check_moved_ringing_call_has_no_media(LinphoneCall *call,
+                                                  bool_t use_ice,
+                                                  const char *ice_remote_ufrag,
+                                                  const char *ice_remote_pwd) {
+	MediaStream *ms;
+	BC_ASSERT_EQUAL(linphone_call_get_state(call), LinphoneCallIncomingReceived, int, "%i");
+	if (linphone_call_get_state(call) != LinphoneCallIncomingReceived) return;
+	BC_ASSERT_EQUAL(_linphone_call_get_nb_audio_starts(call), 0, unsigned int, "%u");
+	ms = linphone_call_get_stream(call, LinphoneStreamTypeAudio);
+	if (!BC_ASSERT_PTR_NOT_NULL(ms)) return;
+	BC_ASSERT_EQUAL(media_stream_get_state(ms), MSStreamInitialized, int, "%i");
+	if (BC_ASSERT_PTR_NOT_NULL(ms->sessions.rtp_session)) {
+		BC_ASSERT_EQUAL((unsigned long long)rtp_session_get_stats(ms->sessions.rtp_session)->packet_sent, 0ULL,
+		                unsigned long long, "%llu");
+	}
+	if (use_ice) check_ringing_call_has_no_ice_checks(call, ice_remote_ufrag, ice_remote_pwd);
+}
+
+/* The callee sends its audio to the RTP address and port the caller announced in its SDP. */
+static void check_callee_rtp_destination(LinphoneCall *callee_call, LinphoneCall *caller_call) {
+	MediaStream *callee_ms = linphone_call_get_stream(callee_call, LinphoneStreamTypeAudio);
+	MediaStream *caller_ms = linphone_call_get_stream(caller_call, LinphoneStreamTypeAudio);
+	const char *caller_sdp_ip = _linphone_call_get_local_rtp_address(caller_call);
+	const char *dest_ip;
+	char ip[64] = {0};
+	int port = 0;
+	RtpSession *session;
+
+	if (!BC_ASSERT_PTR_NOT_NULL(callee_ms) || !BC_ASSERT_PTR_NOT_NULL(caller_ms)) return;
+	session = callee_ms->sessions.rtp_session;
+	bctbx_sockaddr_to_ip_address((struct sockaddr *)&session->rtp.gs.rem_addr, session->rtp.gs.rem_addrlen, ip,
+	                             sizeof(ip), &port);
+	dest_ip = (strncmp(ip, "::ffff:", 7) == 0) ? ip + 7 : ip;
+	ms_message("Callee RTP destination [%s]:%d, caller SDP address [%s], caller RTP port %d", dest_ip, port,
+	           caller_sdp_ip, rtp_session_get_local_port(caller_ms->sessions.rtp_session));
+	BC_ASSERT_EQUAL(port, rtp_session_get_local_port(caller_ms->sessions.rtp_session), int, "%d");
+	BC_ASSERT_STRING_EQUAL(dest_ip, caller_sdp_ip);
+	BC_ASSERT_STRING_EQUAL(_linphone_call_get_remote_rtp_address(callee_call), caller_sdp_ip);
+}
+
+/* With ICE, the callee's audio check list uses the remote credentials of the INVITE the call was moved to. */
+static void check_callee_ice_remote_credentials(LinphoneCall *callee_call, const char *ufrag, const char *pwd) {
+	IceSession *ice = linphone_call_get_ice_session(callee_call);
+	IceCheckList *cl = ice ? ice_session_check_list(ice, 0) : NULL;
+	if (!BC_ASSERT_PTR_NOT_NULL(cl)) return;
+	ms_message("Callee ICE check list remote credentials [%s] [%s], expected [%s] [%s]",
+	           ice_check_list_remote_ufrag(cl), ice_check_list_remote_pwd(cl), ufrag, pwd);
+	BC_ASSERT_STRING_EQUAL(ice_check_list_remote_ufrag(cl), ufrag);
+	BC_ASSERT_STRING_EQUAL(ice_check_list_remote_pwd(cl), pwd);
+}
+
+typedef enum _MovedRingingCallEnd {
+	MovedRingingCallAnswered,
+	MovedRingingCallDeclined,
+	MovedRingingCallCancelled
+} MovedRingingCallEnd;
+
+typedef struct _MovedRingingCallConfig {
+	int moves;               /* Number of network switches while the call rings */
+	MovedRingingCallEnd end; /* How the call ends after the moves */
+	bool_t use_ice;          /* ICE on both cores */
+	bool_t caller_switch;    /* The caller's network switches (new INVITE with Replaces), not the callee's */
+} MovedRingingCallConfig;
+
+/* Case where the callee's network (or the caller's) switches while the call rings and the call is moved, then the call
+ * is answered, declined by the callee or cancelled by the caller. A moved ringing call must keep its audio closed until
+ * it is answered: no stream start, no RTP, no no-RTP timeout, no ICE connectivity checks. The no-RTP timeout is lowered
+ * to 3 s (instead of 30 s by default) so that the answer comes more than twice that timeout after the move while the
+ * proxy still keeps the call (fork timeout). */
+static void recovered_call_on_network_switch_in_early_state_moved(const MovedRingingCallConfig *config) {
+	LinphoneCall *incoming_call = NULL;
+	LinphoneCall *outgoing_call;
+	LinphoneCoreManager *marie = linphone_core_manager_new("marie_rc");
+	LinphoneCoreManager *pauline =
+	    linphone_core_manager_new(transport_supported(LinphoneTransportTls) ? "pauline_rc" : "pauline_tcp_rc");
+	const int nortp_timeout = 3;
+	char *first_ufrag = NULL, *first_pwd = NULL, *first_candidates = NULL;
+	char *moved_ufrag = NULL, *moved_pwd = NULL, *moved_candidates = NULL;
+	int i;
+
+	/* The tester plays a file only for the second core manager: let the caller send RTP too */
+	linphone_core_set_use_files(marie->lc, TRUE);
+	if (config->end == MovedRingingCallAnswered) linphone_core_set_nortp_timeout(pauline->lc, nortp_timeout);
+	if (config->use_ice) {
+		enable_ice(marie);
+		enable_ice(pauline);
+	}
+
+	outgoing_call = linphone_core_invite_address(marie->lc, pauline->identity);
+	linphone_call_ref(outgoing_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 1)))
+		goto end;
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallOutgoingRinging, 1)))
+		goto end;
+	incoming_call = linphone_core_get_current_call(pauline->lc);
+	if (!BC_ASSERT_PTR_NOT_NULL(incoming_call)) goto end;
+	linphone_call_ref(incoming_call);
+
+	if (config->use_ice) {
+		/* The first INVITE's ICE credentials are the caller's, and the callee's ICE session already took them when
+		 * the call came in (MediaSession::initiateIncoming -> IceService::createStreams) */
+		first_ufrag = _linphone_call_get_remote_ice_ufrag(incoming_call);
+		first_pwd = _linphone_call_get_remote_ice_pwd(incoming_call);
+		first_candidates = _linphone_call_get_remote_ice_candidates(incoming_call);
+		ms_message("First INVITE ICE ufrag [%s] pwd [%s] candidates [%s]", first_ufrag, first_pwd, first_candidates);
+		if (!BC_ASSERT_PTR_NOT_NULL(first_ufrag) || !BC_ASSERT_PTR_NOT_NULL(first_pwd) ||
+		    !BC_ASSERT_PTR_NOT_NULL(first_candidates))
+			goto end;
+		BC_ASSERT_STRING_EQUAL(first_ufrag, ice_session_local_ufrag(linphone_call_get_ice_session(outgoing_call)));
+		BC_ASSERT_STRING_EQUAL(first_pwd, ice_session_local_pwd(linphone_call_get_ice_session(outgoing_call)));
+		check_ringing_call_has_no_ice_checks(incoming_call, first_ufrag, first_pwd);
+	}
+
+	for (i = 0; i < config->moves; i++) {
+		if (config->caller_switch) {
+			if (!BC_ASSERT_TRUE(
+			        move_ringing_call_by_caller_network_switch(marie, pauline, outgoing_call, incoming_call)))
+				goto end;
+			BC_ASSERT_PTR_NOT_NULL(
+			    linphone_call_params_get_custom_header(linphone_call_get_remote_params(incoming_call), "Replaces"));
+		} else if (!BC_ASSERT_TRUE(move_ringing_call_by_callee_network_switch(marie, pauline, incoming_call))) goto end;
+		/* The call was moved, not replaced by a new one */
+		BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallIncomingReceived, 1, int, "%d");
+		BC_ASSERT_PTR_EQUAL(linphone_core_get_current_call(pauline->lc), incoming_call);
+		BC_ASSERT_STRING_EQUAL(linphone_call_log_get_call_id(linphone_call_get_call_log(incoming_call)),
+		                       linphone_call_log_get_call_id(linphone_call_get_call_log(outgoing_call)));
+		if (config->use_ice) {
+			bctbx_free(moved_ufrag);
+			bctbx_free(moved_pwd);
+			bctbx_free(moved_candidates);
+			moved_ufrag = _linphone_call_get_remote_ice_ufrag(incoming_call);
+			moved_pwd = _linphone_call_get_remote_ice_pwd(incoming_call);
+			moved_candidates = _linphone_call_get_remote_ice_candidates(incoming_call);
+			ms_message("Moved INVITE ICE ufrag [%s] pwd [%s] candidates [%s]", moved_ufrag, moved_pwd,
+			           moved_candidates);
+			if (!BC_ASSERT_PTR_NOT_NULL(moved_ufrag) || !BC_ASSERT_PTR_NOT_NULL(moved_pwd) ||
+			    !BC_ASSERT_PTR_NOT_NULL(moved_candidates))
+				goto end;
+			if (config->caller_switch) {
+				/* The caller's new INVITE carries its new ICE credentials */
+				BC_ASSERT_STRING_NOT_EQUAL(moved_ufrag, first_ufrag);
+				BC_ASSERT_STRING_NOT_EQUAL(moved_pwd, first_pwd);
+				BC_ASSERT_STRING_EQUAL(moved_ufrag,
+				                       ice_session_local_ufrag(linphone_call_get_ice_session(outgoing_call)));
+				BC_ASSERT_STRING_EQUAL(moved_pwd, ice_session_local_pwd(linphone_call_get_ice_session(outgoing_call)));
+			} else {
+				/* The proxy forked the same INVITE again: same SDP */
+				BC_ASSERT_STRING_EQUAL(moved_ufrag, first_ufrag);
+				BC_ASSERT_STRING_EQUAL(moved_pwd, first_pwd);
+				BC_ASSERT_STRING_EQUAL(moved_candidates, first_candidates);
+			}
+		}
+		if (config->end != MovedRingingCallAnswered) break;
+		wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+		/* Nothing of the new INVITE reached the ICE session at the move: it still has the first INVITE's
+		 * credentials and runs no check */
+		check_moved_ringing_call_has_no_media(incoming_call, config->use_ice, first_ufrag, first_pwd);
+		/* Ring past the no-RTP timeout: the call must not end because of lost media */
+		BC_ASSERT_FALSE(wait_for_until(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallEnd, 1,
+		                               (i == config->moves - 1) ? 7000 : 3000));
+		check_moved_ringing_call_has_no_media(incoming_call, config->use_ice, first_ufrag, first_pwd);
+		BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallError, 0, int, "%d");
+		BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallEnd, 0, int, "%d");
+		BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallError, 0, int, "%d");
+		BC_ASSERT_EQUAL(linphone_call_get_state(outgoing_call), LinphoneCallOutgoingRinging, int, "%i");
+	}
+	if (linphone_call_get_state(incoming_call) != LinphoneCallIncomingReceived) goto end;
+
+	switch (config->end) {
+		case MovedRingingCallAnswered:
+			linphone_call_accept(incoming_call);
+			if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 1)))
+				goto end;
+			if (!BC_ASSERT_TRUE(
+			        wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 1)))
+				goto end;
+			if (config->use_ice) {
+				/* At the answer the callee's ICE session took the moved INVITE's credentials */
+				check_callee_ice_remote_credentials(incoming_call, moved_ufrag, moved_pwd);
+				/* ICE completes, then the caller sends its ICE re-INVITE */
+				BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 2));
+				BC_ASSERT_TRUE(
+				    wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 2));
+				BC_ASSERT_TRUE(check_ice(marie, pauline, LinphoneIceStateHostConnection));
+				check_callee_ice_remote_credentials(incoming_call, moved_ufrag, moved_pwd);
+			}
+			/* The audio stream started once, at the answer */
+			BC_ASSERT_EQUAL(_linphone_call_get_nb_audio_starts(incoming_call), 1, unsigned int, "%u");
+			BC_ASSERT_EQUAL(media_stream_get_state(linphone_call_get_stream(incoming_call, LinphoneStreamTypeAudio)),
+			                MSStreamStarted, int, "%i");
+			check_callee_rtp_destination(incoming_call, outgoing_call);
+			liblinphone_tester_check_rtcp(marie, pauline);
+			{
+				LinphoneCallStats *pauline_stats = linphone_call_get_audio_stats(incoming_call);
+				LinphoneCallStats *marie_stats = linphone_call_get_audio_stats(outgoing_call);
+				if (BC_ASSERT_PTR_NOT_NULL(pauline_stats) && BC_ASSERT_PTR_NOT_NULL(marie_stats)) {
+					BC_ASSERT_GREATER_STRICT((unsigned long long)linphone_call_stats_get_rtp_packet_sent(pauline_stats),
+					                         0ULL, unsigned long long, "%llu");
+					BC_ASSERT_GREATER_STRICT((unsigned long long)linphone_call_stats_get_rtp_packet_recv(pauline_stats),
+					                         0ULL, unsigned long long, "%llu");
+					BC_ASSERT_GREATER_STRICT((unsigned long long)linphone_call_stats_get_rtp_packet_sent(marie_stats),
+					                         0ULL, unsigned long long, "%llu");
+					BC_ASSERT_GREATER_STRICT((unsigned long long)linphone_call_stats_get_rtp_packet_recv(marie_stats),
+					                         0ULL, unsigned long long, "%llu");
+				}
+				if (pauline_stats) linphone_call_stats_unref(pauline_stats);
+				if (marie_stats) linphone_call_stats_unref(marie_stats);
+			}
+			linphone_call_terminate(incoming_call);
+			break;
+		case MovedRingingCallDeclined:
+			wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+			linphone_call_decline(incoming_call, LinphoneReasonDeclined);
+			break;
+		case MovedRingingCallCancelled:
+			wait_for_until(marie->lc, pauline->lc, NULL, 0, 1000);
+			linphone_call_terminate(outgoing_call);
+			break;
+	}
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallEnd, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallEnd, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallIncomingReceived, 1, int, "%d");
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallError, 0, int, "%d");
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallError, 0, int, "%d");
+	{
+		LinphoneCallLog *pauline_log = linphone_call_get_call_log(incoming_call);
+		LinphoneCallLog *marie_log = linphone_call_get_call_log(outgoing_call);
+		BC_ASSERT_STRING_EQUAL(linphone_call_log_get_call_id(pauline_log), linphone_call_log_get_call_id(marie_log));
+		switch (config->end) {
+			case MovedRingingCallAnswered:
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(pauline_log), LinphoneCallSuccess, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(marie_log), LinphoneCallSuccess, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_get_reason(incoming_call), LinphoneReasonNone, int, "%i");
+				break;
+			case MovedRingingCallDeclined:
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(pauline_log), LinphoneCallDeclined, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(marie_log), LinphoneCallDeclined, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_log_get_duration(pauline_log), 0, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_get_reason(incoming_call), LinphoneReasonDeclined, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_get_reason(outgoing_call), LinphoneReasonDeclined, int, "%i");
+				BC_ASSERT_EQUAL(linphone_error_info_get_protocol_code(linphone_call_get_error_info(outgoing_call)), 603,
+				                int, "%i");
+				break;
+			case MovedRingingCallCancelled:
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(pauline_log), LinphoneCallMissed, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_log_get_status(marie_log), LinphoneCallAborted, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_log_get_duration(pauline_log), 0, int, "%i");
+				BC_ASSERT_EQUAL(linphone_call_get_reason(incoming_call), LinphoneReasonNone, int, "%i");
+				BC_ASSERT_EQUAL(linphone_error_info_get_protocol_code(linphone_call_get_error_info(incoming_call)), 0,
+				                int, "%i");
+				break;
+		}
+	}
+
+end:
+	bctbx_free(first_ufrag);
+	bctbx_free(first_pwd);
+	bctbx_free(first_candidates);
+	bctbx_free(moved_ufrag);
+	bctbx_free(moved_pwd);
+	bctbx_free(moved_candidates);
+	if (incoming_call) linphone_call_unref(incoming_call);
+	linphone_call_unref(outgoing_call);
+	linphone_core_manager_destroy(marie);
+	linphone_core_manager_destroy(pauline);
+}
+
+static void recovered_call_on_network_switch_in_early_state_3_no_media_before_answer(void) {
+	const MovedRingingCallConfig config = {1, MovedRingingCallAnswered, FALSE, FALSE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static void recovered_call_on_network_switch_in_early_state_3_moved_twice(void) {
+	const MovedRingingCallConfig config = {2, MovedRingingCallAnswered, FALSE, FALSE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static void recovered_call_on_network_switch_in_early_state_3_declined(void) {
+	const MovedRingingCallConfig config = {1, MovedRingingCallDeclined, FALSE, FALSE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static void recovered_call_on_network_switch_in_early_state_3_cancelled(void) {
+	const MovedRingingCallConfig config = {1, MovedRingingCallCancelled, FALSE, FALSE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static void recovered_call_on_network_switch_in_early_state_3_no_media_before_answer_ice(void) {
+	const MovedRingingCallConfig config = {1, MovedRingingCallAnswered, TRUE, FALSE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static void recovered_call_on_network_switch_in_early_state_1_no_media_before_answer_new_ice_credentials(void) {
+	const MovedRingingCallConfig config = {1, MovedRingingCallAnswered, TRUE, TRUE};
+	recovered_call_on_network_switch_in_early_state_moved(&config);
+}
+
+static unsigned long long get_audio_rtp_packets(LinphoneCall *call, bool_t sent) {
+	MediaStream *ms = linphone_call_get_stream(call, LinphoneStreamTypeAudio);
+	const rtp_stats_t *stats =
+	    (ms && ms->sessions.rtp_session) ? rtp_session_get_stats(ms->sessions.rtp_session) : NULL;
+	if (!stats) return 0;
+	return (unsigned long long)(sent ? stats->packet_sent : stats->packet_recv);
+}
+
+/* Case where the callee accepted early media, then its network switches and the call is moved: the early media stream
+ * keeps running across the move as before (early media was accepted on purpose), then the call is answered. */
+static void recovered_call_on_network_switch_in_early_state_3_early_media(void) {
+	LinphoneCall *incoming_call = NULL;
+	LinphoneCall *outgoing_call;
+	LinphoneCoreManager *marie = linphone_core_manager_new("marie_rc");
+	LinphoneCoreManager *pauline =
+	    linphone_core_manager_new(transport_supported(LinphoneTransportTls) ? "pauline_rc" : "pauline_tcp_rc");
+	unsigned long long pauline_sent, marie_recv;
+
+	linphone_core_set_use_files(marie->lc, TRUE);
+	outgoing_call = linphone_core_invite_address(marie->lc, pauline->identity);
+	linphone_call_ref(outgoing_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 1)))
+		goto end;
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallOutgoingRinging, 1)))
+		goto end;
+	incoming_call = linphone_core_get_current_call(pauline->lc);
+	if (!BC_ASSERT_PTR_NOT_NULL(incoming_call)) goto end;
+	linphone_call_ref(incoming_call);
+
+	linphone_call_accept_early_media(incoming_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingEarlyMedia, 1)))
+		goto end;
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallOutgoingEarlyMedia, 1)))
+		goto end;
+	BC_ASSERT_EQUAL(_linphone_call_get_nb_audio_starts(incoming_call), 1, unsigned int, "%u");
+
+	if (!BC_ASSERT_TRUE(move_ringing_call_by_callee_network_switch(marie, pauline, incoming_call))) goto end;
+	BC_ASSERT_EQUAL(pauline->stat.number_of_LinphoneCallIncomingReceived, 1, int, "%d");
+	BC_ASSERT_PTR_EQUAL(linphone_core_get_current_call(pauline->lc), incoming_call);
+	BC_ASSERT_EQUAL(linphone_call_get_state(incoming_call), LinphoneCallIncomingEarlyMedia, int, "%i");
+	BC_ASSERT_STRING_EQUAL(linphone_call_log_get_call_id(linphone_call_get_call_log(incoming_call)),
+	                       linphone_call_log_get_call_id(linphone_call_get_call_log(outgoing_call)));
+
+	/* The early media keeps flowing from the callee to the caller after the move */
+	BC_ASSERT_EQUAL(media_stream_get_state(linphone_call_get_stream(incoming_call, LinphoneStreamTypeAudio)),
+	                MSStreamStarted, int, "%i");
+	pauline_sent = get_audio_rtp_packets(incoming_call, TRUE);
+	marie_recv = get_audio_rtp_packets(outgoing_call, FALSE);
+	wait_for_until(marie->lc, pauline->lc, NULL, 0, 2000);
+	BC_ASSERT_GREATER_STRICT(get_audio_rtp_packets(incoming_call, TRUE), pauline_sent, unsigned long long, "%llu");
+	BC_ASSERT_GREATER_STRICT(get_audio_rtp_packets(outgoing_call, FALSE), marie_recv, unsigned long long, "%llu");
+	if (linphone_call_get_state(incoming_call) != LinphoneCallIncomingEarlyMedia) goto end;
+
+	linphone_call_accept(incoming_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 1)))
+		goto end;
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 1)))
+		goto end;
+	check_callee_rtp_destination(incoming_call, outgoing_call);
+	liblinphone_tester_check_rtcp(marie, pauline);
+	BC_ASSERT_GREATER_STRICT(get_audio_rtp_packets(incoming_call, FALSE), 0ULL, unsigned long long, "%llu");
+	BC_ASSERT_GREATER_STRICT(get_audio_rtp_packets(outgoing_call, FALSE), 0ULL, unsigned long long, "%llu");
+
+	linphone_call_terminate(incoming_call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallEnd, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_EQUAL(linphone_call_log_get_status(linphone_call_get_call_log(incoming_call)), LinphoneCallSuccess, int,
+	                "%i");
+
+end:
+	if (incoming_call) linphone_call_unref(incoming_call);
+	linphone_call_unref(outgoing_call);
+	linphone_core_manager_destroy(marie);
+	linphone_core_manager_destroy(pauline);
+}
+
 /* This test simulates a socket disconnection (like broken pipe, connection reset by peer etc...) during an incoming
  * call in ringing state, but WITHOUT the network being down/up. This case is unhandled in the library and results in
  * the call being totally lost. Uncomment this test when this is implemented in the library. The issue is tracked by
@@ -1131,6 +1592,27 @@ static test_t call_recovery_tests[] = {
                  "CallRecovery"),
     TEST_ONE_TAG("Recovered call on network switch in early state 3",
                  recovered_call_on_network_switch_in_early_state_3,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, no media before answer",
+                 recovered_call_on_network_switch_in_early_state_3_no_media_before_answer,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, moved twice",
+                 recovered_call_on_network_switch_in_early_state_3_moved_twice,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, declined",
+                 recovered_call_on_network_switch_in_early_state_3_declined,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, cancelled",
+                 recovered_call_on_network_switch_in_early_state_3_cancelled,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, early media",
+                 recovered_call_on_network_switch_in_early_state_3_early_media,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 3, no media before answer, ICE",
+                 recovered_call_on_network_switch_in_early_state_3_no_media_before_answer_ice,
+                 "CallRecovery"),
+    TEST_ONE_TAG("Recovered call on network switch in early state 1, no media before answer, new ICE credentials",
+                 recovered_call_on_network_switch_in_early_state_1_no_media_before_answer_new_ice_credentials,
                  "CallRecovery"),
     TEST_ONE_TAG("Recovered call on network switch in early state 4",
                  recovered_call_on_network_switch_in_early_state_4,

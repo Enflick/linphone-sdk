@@ -1237,6 +1237,36 @@ const char *_linphone_call_get_remote_rtp_address(const LinphoneCall *call) {
 	return _linphone_call_get_remote_desc(call)->getConnectionAddress().c_str();
 }
 
+static char *_linphone_call_get_remote_ice_credential(const LinphoneCall *call, bool ufrag) {
+	const SalMediaDescription *md = _linphone_call_get_remote_desc(call);
+	if (!md) return NULL;
+	const std::string &value = ufrag ? md->ice_ufrag : md->ice_pwd;
+	if (!value.empty()) return bctbx_strdup(value.c_str());
+	if (md->streams.empty()) return NULL;
+	const std::string &streamValue = ufrag ? md->streams[0].getIceUfrag() : md->streams[0].getIcePwd();
+	return streamValue.empty() ? NULL : bctbx_strdup(streamValue.c_str());
+}
+
+char *_linphone_call_get_remote_ice_ufrag(const LinphoneCall *call) {
+	return _linphone_call_get_remote_ice_credential(call, true);
+}
+
+char *_linphone_call_get_remote_ice_pwd(const LinphoneCall *call) {
+	return _linphone_call_get_remote_ice_credential(call, false);
+}
+
+char *_linphone_call_get_remote_ice_candidates(const LinphoneCall *call) {
+	const SalMediaDescription *md = _linphone_call_get_remote_desc(call);
+	if (!md || md->streams.empty() || md->streams[0].getIceCandidates().empty()) return NULL;
+	std::string candidates;
+	for (const auto &candidate : md->streams[0].getIceCandidates()) {
+		if (!candidates.empty()) candidates += " ";
+		candidates += candidate.type + ":" + candidate.addr + ":" + std::to_string(candidate.port) + "/" +
+		              std::to_string(candidate.componentID);
+	}
+	return bctbx_strdup(candidates.c_str());
+}
+
 void check_session_error(LinphoneConferenceScheduler *scheduler, LinphoneReason reason) {
 	auto cppScheduler = ConferenceScheduler::toCpp(scheduler);
 	auto sipConferenceScheduler = dynamic_cast<SIPConferenceScheduler *>(cppScheduler);

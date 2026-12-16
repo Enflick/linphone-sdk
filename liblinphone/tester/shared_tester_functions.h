@@ -96,6 +96,11 @@ bool_t _linphone_participant_device_get_real_time_text_enabled(const LinphonePar
 
 const char *_linphone_call_get_local_rtp_address(const LinphoneCall *call);
 const char *_linphone_call_get_remote_rtp_address(const LinphoneCall *call);
+/* ICE credentials and candidates in the remote SDP of the call's current op (session level, else the first stream).
+ * The returned strings are copies, to be freed with bctbx_free(); NULL if there are none. */
+char *_linphone_call_get_remote_ice_ufrag(const LinphoneCall *call);
+char *_linphone_call_get_remote_ice_pwd(const LinphoneCall *call);
+char *_linphone_call_get_remote_ice_candidates(const LinphoneCall *call);
 
 bool_t linphone_conference_type_is_full_state(const char *text);
 void check_video_conference(bctbx_list_t *lcs,
