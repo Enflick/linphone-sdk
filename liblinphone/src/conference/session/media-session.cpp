@@ -660,6 +660,11 @@ void MediaSessionPrivate::remoteRinging() {
 
 void MediaSessionPrivate::replaceOp(SalCallOp *newOp) {
 	CallSessionPrivate::replaceOp(newOp);
+	if (state == CallSession::State::IncomingReceived) {
+		// The call is still ringing: the streams are rendered by accept() from the new op's media descriptions
+		lInfo() << "MediaSessionPrivate::replaceOp(): call is ringing, streams stay closed until it is accepted";
+		return;
+	}
 	updateStreams(newOp->getFinalMediaDescription(), state);
 }
 
