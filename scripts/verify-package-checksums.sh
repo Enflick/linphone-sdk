@@ -4,9 +4,12 @@
 # Fails when an artifact is missing, when its URL is outside NEXUS-RELEASE-ROOT,
 # or when `swift package compute-checksum` differs from the declared checksum.
 #
-# Nexus credentials come from NEXUS_CAPI_USER / NEXUS_CAPI_PASSWORD (CI secrets)
-# and are passed to curl through a temporary netrc file, never on the command
-# line. Without them, curl falls back to ~/.netrc if it has an entry.
+# Nexus credentials come from NEXUS_CAPI_USER / NEXUS_CAPI_PASSWORD and are
+# passed to curl through a temporary netrc file, never on the command line.
+# Without them, curl falls back to ~/.netrc if it has an entry.
+#
+# Not wired into CI yet: the CI Nexus account can't read ios-release (HTTP 403,
+# SRE-1492). Run it locally before merging a package update.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
