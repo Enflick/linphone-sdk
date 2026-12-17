@@ -116,6 +116,12 @@ public class AndroidPlatformHelper {
 
     private static volatile AndroidPlatformHelper sInstance;
 
+    // One activity monitor for the whole process, registered by the first helper's init() and never
+    // unregistered. It reports to the current helper through instance(), so it keeps working across cores.
+    // A monitor registered while an activity is resumed misses the first move to the background, so one
+    // registered per core or per start would make each later core miss it.
+    private static ActivityMonitor sActivityMonitor;
+
     public static boolean isReady() {
         return sInstance != null;
     }
@@ -164,9 +170,9 @@ public class AndroidPlatformHelper {
     private Timer mForcedIterateTimer;
     private Runnable mIterateRunnable;
     private int mIterateSchedule;
-    private Application.ActivityLifecycleCallbacks mActivityCallbacks;
 
     private CoreListenerStub mListener;
+    private boolean mCoreStarted;
     private AudioHelper mAudioHelper;
     private BluetoothHelper mBluetoothHelper;
     private ShutdownReceiver mShutdownReceiver;
@@ -297,47 +303,16 @@ public class AndroidPlatformHelper {
         dumpLinphoneInformation();
         DeviceUtils.logPreviousCrashesIfAny(mContext); // Android 11 only
 
-        mActivityCallbacks = new ActivityMonitor();
-        ((Application) mContext).registerActivityLifecycleCallbacks(mActivityCallbacks);
+        registerActivityMonitorOnce(mContext);
 
         PushNotificationUtils.init(mContext);
         if (!PushNotificationUtils.isAvailable(mContext)) {
             Log.w("[Platform Helper] Push notifications aren't available (see push utils log)");
         }
         
-        if (isAndroidXMediaAvailable()) {
-            mAudioHelper = new AudioHelper(mContext);
-        } else {
-            Log.w("[Platform Helper] Do you have a dependency on androidx.media:media:1.2.0 or newer?");
-        }
-        mBluetoothHelper = new BluetoothHelper(mContext);
-
-        mDisplayListener = new DisplayManager.DisplayListener() {
-            @Override
-            public void onDisplayAdded(int displayId) {
-                Log.d("[Platform Helper] Display added: ", displayId);
-            }
-
-            @Override
-            public void onDisplayChanged(int displayId) {
-                Log.d("[Platform Helper] Display changed: ", displayId);
-                updateOrientation(displayId);
-            }
-
-            @Override
-            public void onDisplayRemoved(int displayId) {
-                Log.d("[Platform Helper] Display removed: ", displayId);
-            }
-        };
+        // The audio and Bluetooth helpers, the display listener and the shutdown receiver follow the Core:
+        // onLinphoneCoreStart() registers them and onLinphoneCoreStop() unregisters them.
         mDisplayManager = (DisplayManager) mContext.getSystemService(Context.DISPLAY_SERVICE);
-        mDisplayManager.registerDisplayListener(mDisplayListener, mHandler);
-
-        IntentFilter shutdownIntentFilter = new IntentFilter(Intent.ACTION_SHUTDOWN);
-        // Without that the broadcast timeout might be reached before we were called
-        shutdownIntentFilter.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY - 1);
-        mShutdownReceiver = new ShutdownReceiver();
-        Log.i("[Platform Helper] Registering shutdown receiver");
-        mContext.registerReceiver(mShutdownReceiver, shutdownIntentFilter);
 
         mServiceClass = getServiceClass();
         if (mServiceClass == null) mServiceClass = CoreService.class;
@@ -346,6 +321,13 @@ public class AndroidPlatformHelper {
     }
 
     public void onLinphoneCoreStart(Core core, boolean monitoringEnabled) {
+        // A Core can start again on the same helper after a stop. A second start before the stop must not
+        // register anything a second time (linphone_core_start doesn't make that call, other callers might).
+        if (mCoreStarted) {
+            Log.w("[Platform Helper] onLinphoneCoreStart called again before onLinphoneCoreStop, ignoring");
+            return;
+        }
+        mCoreStarted = true;
         Log.i("[Platform Helper] onLinphoneCoreStart, network monitoring is " + monitoringEnabled);
         mCore = core;
         mMonitoringEnabled = monitoringEnabled;
@@ -466,7 +448,25 @@ public class AndroidPlatformHelper {
             Log.i("[Platform Helper] Push information cleared from storage");
         }
         
+        startDeviceMonitoring();
         startNetworkMonitoring();
+        replayForegroundIfActive();
+    }
+
+    // The Core starts in background (CorePrivate::init). The process-wide activity monitor only reports changes, so
+    // if the app is already in the foreground, tell this Core now. Only the native state is replayed: the start's fast
+    // core.iterate() schedule stays, and its reset timer then picks the foreground schedule.
+    private void replayForegroundIfActive() {
+        Runnable replayRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (mCore == null || sActivityMonitor == null || !sActivityMonitor.isActive()) return;
+                Log.i("[Platform Helper] App is already in foreground, telling the starting Core");
+                enterForeground(mCore.getNativePointer());
+                updateOrientation(Display.DEFAULT_DISPLAY);
+            }
+        };
+        dispatchOnCoreThread(replayRunnable);
     }
 
     public void stop() {
@@ -497,6 +497,10 @@ public class AndroidPlatformHelper {
         stopAutoIterate();
         stopTimerToResetAutoIterateSchedule();
         stopNetworkMonitoring();
+        stopDeviceMonitoring();
+        // A reload still pending finds no Core and never clears the flag, so the next start would skip every reload.
+        mReloadSoundDevicesScheduled = false;
+        mCoreStarted = false;
 
         if (mCore != null) {
             mCore.removeListener(mListener);
@@ -527,32 +531,12 @@ public class AndroidPlatformHelper {
         mNativePtr = 0;
         mHandler.removeCallbacksAndMessages(null);
 
-        if (mActivityCallbacks != null) {
-            ((Application) mContext).unregisterActivityLifecycleCallbacks(mActivityCallbacks);
-            mActivityCallbacks = null;
-        }
-
-        if (mBluetoothHelper != null) {
-            mBluetoothHelper.destroy(mContext);
-            mBluetoothHelper = null;
-        }
-
-        if (mShutdownReceiver != null) {
-            Log.i("[Platform Helper] Unregistering shutdown receiver");
-            mContext.unregisterReceiver(mShutdownReceiver);
-            mShutdownReceiver = null;
-        }
-        
-        if (mAudioHelper != null) {
-            mAudioHelper.destroy(mContext);
-            mAudioHelper = null;
-        }
-
-        if (mDisplayManager != null && mDisplayListener != null) {
-            mDisplayManager.unregisterDisplayListener(mDisplayListener);
-            mDisplayListener = null;
-            mDisplayManager = null;
-        }
+        // The process-wide activity monitor stays registered (see sActivityMonitor).
+        // Unregisters whatever the Core's start registered, if the Core wasn't stopped first.
+        // Both are null-safe, so they do nothing after onLinphoneCoreStop.
+        stopNetworkMonitoring();
+        stopDeviceMonitoring();
+        mDisplayManager = null;
 
         if (mHandler != null) {
             mHandler.removeCallbacksAndMessages(null);
@@ -1264,6 +1248,83 @@ public class AndroidPlatformHelper {
         return networkManager;
     }
 
+    private static synchronized void registerActivityMonitorOnce(Context context) {
+        if (sActivityMonitor != null) return;
+        sActivityMonitor = new ActivityMonitor();
+        ((Application) context).registerActivityLifecycleCallbacks(sActivityMonitor);
+        Log.i("[Platform Helper] Activity monitor registered for the process");
+    }
+
+    // Registers the receivers and listeners that only a running Core needs. Each one is skipped if it is
+    // already registered, so a second call registers nothing more.
+    private void startDeviceMonitoring() {
+        if (mAudioHelper == null) {
+            if (isAndroidXMediaAvailable()) {
+                mAudioHelper = new AudioHelper(mContext);
+            } else {
+                Log.w("[Platform Helper] Do you have a dependency on androidx.media:media:1.2.0 or newer?");
+            }
+        }
+
+        if (mBluetoothHelper == null) {
+            mBluetoothHelper = new BluetoothHelper(mContext);
+        }
+
+        if (mDisplayListener == null && mDisplayManager != null) {
+            mDisplayListener = new DisplayManager.DisplayListener() {
+                @Override
+                public void onDisplayAdded(int displayId) {
+                    Log.d("[Platform Helper] Display added: ", displayId);
+                }
+
+                @Override
+                public void onDisplayChanged(int displayId) {
+                    Log.d("[Platform Helper] Display changed: ", displayId);
+                    updateOrientation(displayId);
+                }
+
+                @Override
+                public void onDisplayRemoved(int displayId) {
+                    Log.d("[Platform Helper] Display removed: ", displayId);
+                }
+            };
+            mDisplayManager.registerDisplayListener(mDisplayListener, mHandler);
+        }
+
+        if (mShutdownReceiver == null) {
+            IntentFilter shutdownIntentFilter = new IntentFilter(Intent.ACTION_SHUTDOWN);
+            // Without that the broadcast timeout might be reached before we were called
+            shutdownIntentFilter.setPriority(IntentFilter.SYSTEM_HIGH_PRIORITY - 1);
+            mShutdownReceiver = new ShutdownReceiver();
+            Log.i("[Platform Helper] Registering shutdown receiver");
+            mContext.registerReceiver(mShutdownReceiver, shutdownIntentFilter);
+        }
+    }
+
+    // Unregisters what startDeviceMonitoring() registered. Safe to call when nothing is registered.
+    private void stopDeviceMonitoring() {
+        if (mBluetoothHelper != null) {
+            mBluetoothHelper.destroy(mContext);
+            mBluetoothHelper = null;
+        }
+
+        if (mShutdownReceiver != null) {
+            Log.i("[Platform Helper] Unregistering shutdown receiver");
+            mContext.unregisterReceiver(mShutdownReceiver);
+            mShutdownReceiver = null;
+        }
+
+        if (mAudioHelper != null) {
+            mAudioHelper.destroy(mContext);
+            mAudioHelper = null;
+        }
+
+        if (mDisplayManager != null && mDisplayListener != null) {
+            mDisplayManager.unregisterDisplayListener(mDisplayListener);
+            mDisplayListener = null;
+        }
+    }
+
     private void startNetworkMonitoring() {
         if (!mMonitoringEnabled) return;
 
@@ -1574,7 +1635,7 @@ public class AndroidPlatformHelper {
                 Log.i("[Platform Helper] App has lost audio focus, pausing all calls");
                 pauseAllCalls(mCore.getNativePointer());
             }
-            mAudioHelper.releaseCallAudioFocus();
+            if (mAudioHelper != null) mAudioHelper.releaseCallAudioFocus();
         } else {
             Log.w("[Platform Helper] Audio focus lost but keeping calls running");
         }

@@ -86,6 +86,10 @@ public class ActivityMonitor implements Application.ActivityLifecycleCallbacks {
         activities.remove(activity);
     }
 
+    public synchronized boolean isActive() {
+        return mActive;
+    }
+
     void startInactivityChecker() {
         if (mLastChecker != null) mLastChecker.cancel();
         AndroidDispatcher.dispatchOnUIThreadAfter((mLastChecker = new InactivityChecker()), 2000);
@@ -133,13 +137,13 @@ public class ActivityMonitor implements Application.ActivityLifecycleCallbacks {
 
         @Override
         public void run() {
-            if (AndroidPlatformHelper.isReady()) {
-                synchronized (AndroidPlatformHelper.instance()) {
-                    if (!isCanceled) {
-                        if (ActivityMonitor.this.mRunningActivities == 0 && mActive) {
-                            mActive = false;
-                            onBackgroundMode();
-                        }
+            // Clears mActive even when no helper is ready: the monitor outlives the helpers, and a later
+            // Core's start reads it (isActive). onBackgroundMode() tells the helper only if one is ready.
+            synchronized (ActivityMonitor.this) {
+                if (!isCanceled) {
+                    if (ActivityMonitor.this.mRunningActivities == 0 && mActive) {
+                        mActive = false;
+                        onBackgroundMode();
                     }
                 }
             }
