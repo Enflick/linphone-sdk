@@ -2,6 +2,7 @@
 # Download every binaryTarget in Package.swift and check its checksum.
 #
 # Fails when an artifact is missing, when its URL is outside NEXUS-RELEASE-ROOT,
+# when its URL has a "." or ".." path segment (plain or %2e-encoded),
 # or when `swift package compute-checksum` differs from the declared checksum.
 #
 # Nexus credentials come from NEXUS_CAPI_USER / NEXUS_CAPI_PASSWORD and are
@@ -62,6 +63,12 @@ count=0
 failures=0
 while IFS=$'\t' read -r name url expected; do
   count=$((count + 1))
+  # A "." or ".." segment (also as %2e) could step outside the release root.
+  if printf '%s\n' "$url" | grep -Eiq '/(\.|%2e){1,2}(/|[?#]|$)'; then
+    echo "FAIL ${name}: URL has a dot path segment: ${url}" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   case "$url" in
     "$release_root"/*) ;;
     *)
