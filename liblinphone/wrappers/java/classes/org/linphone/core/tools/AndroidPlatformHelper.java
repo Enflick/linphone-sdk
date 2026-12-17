@@ -514,6 +514,8 @@ public class AndroidPlatformHelper {
 
         // The process-wide activity monitor stays registered (see sActivityMonitor).
         // Unregisters whatever the Core's start registered, if the Core wasn't stopped first.
+        // Both are null-safe, so they do nothing after onLinphoneCoreStop.
+        stopNetworkMonitoring();
         stopDeviceMonitoring();
         mDisplayManager = null;
 
