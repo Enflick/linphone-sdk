@@ -86,6 +86,10 @@ public class ActivityMonitor implements Application.ActivityLifecycleCallbacks {
         activities.remove(activity);
     }
 
+    public synchronized boolean isActive() {
+        return mActive;
+    }
+
     void startInactivityChecker() {
         if (mLastChecker != null) mLastChecker.cancel();
         AndroidDispatcher.dispatchOnUIThreadAfter((mLastChecker = new InactivityChecker()), 2000);

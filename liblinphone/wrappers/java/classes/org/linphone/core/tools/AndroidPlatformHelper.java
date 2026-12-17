@@ -120,7 +120,7 @@ public class AndroidPlatformHelper {
     // unregistered. It reports to the current helper through instance(), so it keeps working across cores.
     // A monitor registered while an activity is resumed misses the first move to the background, so one
     // registered per core or per start would make each later core miss it.
-    private static Application.ActivityLifecycleCallbacks sActivityMonitor;
+    private static ActivityMonitor sActivityMonitor;
 
     public static boolean isReady() {
         return sInstance != null;
@@ -450,6 +450,23 @@ public class AndroidPlatformHelper {
         
         startDeviceMonitoring();
         startNetworkMonitoring();
+        replayForegroundIfActive();
+    }
+
+    // The Core starts in background (CorePrivate::init). The process-wide activity monitor only reports changes, so
+    // if the app is already in the foreground, tell this Core now. Only the native state is replayed: the start's fast
+    // core.iterate() schedule stays, and its reset timer then picks the foreground schedule.
+    private void replayForegroundIfActive() {
+        Runnable replayRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (mCore == null || sActivityMonitor == null || !sActivityMonitor.isActive()) return;
+                Log.i("[Platform Helper] App is already in foreground, telling the starting Core");
+                enterForeground(mCore.getNativePointer());
+                updateOrientation(Display.DEFAULT_DISPLAY);
+            }
+        };
+        dispatchOnCoreThread(replayRunnable);
     }
 
     public void stop() {
@@ -481,6 +498,8 @@ public class AndroidPlatformHelper {
         stopTimerToResetAutoIterateSchedule();
         stopNetworkMonitoring();
         stopDeviceMonitoring();
+        // A reload still pending finds no Core and never clears the flag, so the next start would skip every reload.
+        mReloadSoundDevicesScheduled = false;
         mCoreStarted = false;
 
         if (mCore != null) {
