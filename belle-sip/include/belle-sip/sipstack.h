@@ -137,6 +137,18 @@ belle_sip_stack_add_user_host_entry(belle_sip_stack_t *stack, const char *ip, co
 BELLESIP_EXPORT void belle_sip_stack_set_dns_servers(belle_sip_stack_t *stack, const belle_sip_list_t *servers);
 
 /**
+ * Fork-internal, used only by liblinphone.
+ * Use the last good IPv4 addresses of a host when its lookup fails or takes too long. Off by default.
+ * @param stack the stack
+ * @param enabled TRUE to turn the fallback on. FALSE forgets the addresses in memory and leaves the file alone.
+ * @param file where the addresses survive a restart, read by this call. NULL to keep them in memory only.
+ * @param max_age_s how long an address can be used after it was last confirmed, in seconds. Default if not positive.
+ * @param wait_ms how long to wait for DNS when the host has a remembered address. Default if not positive.
+ **/
+BELLESIP_EXPORT void belle_sip_stack_set_dns_last_good_fallback(
+    belle_sip_stack_t *stack, int enabled, const char *file, int max_age_s, int wait_ms);
+
+/**
  * Get the additional DNS hosts file.
  * @return The path to the additional DNS hosts file.
  **/

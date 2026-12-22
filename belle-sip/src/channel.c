@@ -1616,6 +1616,21 @@ static const struct addrinfo *addrinfo_is_first(const struct addrinfo *ai, const
 	return NULL;
 }
 
+/* Must be called while current_peer still points to the address in use, before it is updated from the new results. */
+static void channel_confirm_fresh_addresses(belle_sip_channel_t *obj) {
+	const struct addrinfo *peer = NULL;
+
+	if (obj->lp == NULL) return; /* not a SIP channel */
+	if (strcasecmp(belle_sip_channel_get_transport_name(obj), "TLS") == 0) {
+		/* Anyone can answer a DNS query, for example a Wi-Fi login page. Only the certificate check tells that an
+		 * address is good, and this connection has passed it only for the address in use. */
+		if (!obj->tls_peer_verified || !obj->current_peer) return;
+		peer = addrinfo_in_list(obj->current_peer, obj->peer_list);
+		if (!peer) return;
+	}
+	belle_sip_stack_dns_last_good_confirm(obj->stack, obj->resolver_results, peer, FALSE);
+}
+
 static void channel_res_done(void *data, belle_sip_resolver_results_t *results) {
 	belle_sip_channel_t *obj = (belle_sip_channel_t *)data;
 	const struct addrinfo *ai_list = NULL;
@@ -1637,6 +1652,7 @@ static void channel_res_done(void *data, belle_sip_resolver_results_t *results) 
 
 	if (ai_list) {
 		int ttl = belle_sip_resolver_results_get_ttl(results);
+		channel_confirm_fresh_addresses(obj);
 		/* setup now our current_peer. It can be initialized for the first time, kept as before, or changed*/
 		if (!obj->current_peer) {
 			/*first time we connect*/
@@ -1779,6 +1795,10 @@ void belle_sip_channel_force_close(belle_sip_channel_t *obj) {
 
 void belle_sip_channel_check_dns_reusability(belle_sip_channel_t *obj) {
 	if (obj->dns_ttl_timedout) {
+		/* A remembered answer is short-lived, and trying its addresses one after the other can take longer. A new
+		 * resolution would set this channel READY without a connection, and skip the addresses not tried yet. */
+		if (obj->state != BELLE_SIP_CHANNEL_READY && belle_sip_resolver_results_is_remembered(obj->resolver_results))
+			return;
 		obj->dns_ttl_timedout = FALSE;
 		belle_sip_channel_resolve(obj);
 	}

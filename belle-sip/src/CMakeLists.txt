@@ -85,6 +85,8 @@ set(BELLE_SIP_SOURCE_FILES_C
 	dialog.c
 	dns/dns.c
 	dns/dns.h
+	dns_last_good.c
+	dns_last_good.h
 	http-listener.c
 	http-provider.c
 	ict.c

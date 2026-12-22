@@ -143,6 +143,7 @@ struct belle_sip_channel {
 	unsigned char no_srv; /* Set to 1 if SRV must be skipped */
 	unsigned char ping_pong_enabled;
 	unsigned char pong_support_confirmed;
+	unsigned char tls_peer_verified; /* Set while connected with TLS, once the certificate check has passed */
 };
 
 #define BELLE_SIP_CHANNEL(obj) BELLE_SIP_CAST(obj, belle_sip_channel_t)

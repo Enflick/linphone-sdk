@@ -149,6 +149,7 @@ private:
 	void initFromSection(const LinphoneConfig *config, const char *section);
 	void stunServerResolved(belle_sip_resolver_results_t *results);
 	void clearResolverContexts();
+	void dropRememberedResults();
 	void *mUserData = nullptr;
 	std::function<void(bool)> mCompletionRoutine = nullptr;
 	SalResolverContext mStunResolverContext;

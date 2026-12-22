@@ -48,6 +48,8 @@ set(SOURCE_FILES_C
 	belle_sip_uri_tester.c
 	belle_sip_fast_uri_tester.c
 	cast_test.c
+	fake_dns_server.c
+	fake_dns_server.h
 	register_tester.h
 )
 

@@ -38,6 +38,7 @@
 #include <dns_util.h>
 #endif /* HAVE_DNS_SERVICE */
 #include "dns/dns.h"
+#include "dns_last_good.h"
 
 #define DNS_EAGAIN EAGAIN
 
@@ -51,6 +52,9 @@ static const int belle_sip_aaaa_timeout_after_a_received = 3000;
  */
 static const int belle_sip_srv_timeout_after_a_received = 3000;
 
+/* TTL of a remembered answer, in seconds, as RFC 8767 suggests, so that DNS is soon asked again. */
+static const int belle_sip_remembered_answer_ttl = 30;
+
 typedef struct belle_sip_simple_resolver_context belle_sip_simple_resolver_context_t;
 #define BELLE_SIP_SIMPLE_RESOLVER_CONTEXT(obj) BELLE_SIP_CAST(obj, belle_sip_simple_resolver_context_t)
 
@@ -59,6 +63,14 @@ typedef struct belle_sip_combined_resolver_context belle_sip_combined_resolver_c
 
 typedef struct belle_sip_dual_resolver_context belle_sip_dual_resolver_context_t;
 #define BELLE_SIP_DUAL_RESOLVER_CONTEXT(obj) BELLE_SIP_CAST(obj, belle_sip_dual_resolver_context_t)
+
+typedef struct belle_sip_last_good_resolver_context belle_sip_last_good_resolver_context_t;
+#define BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(obj) BELLE_SIP_CAST(obj, belle_sip_last_good_resolver_context_t)
+
+/* The A/AAAA lookup that never gives a remembered answer, for the lookups that run inside another one. */
+static belle_sip_resolver_context_t *resolve_a_from_dns(
+    belle_sip_stack_t *stack, const char *name, int port, int family, belle_sip_resolver_callback_t cb, void *data);
+static belle_sip_resolver_results_t *take_partial_results(belle_sip_resolver_context_t *obj);
 
 struct belle_sip_dns_srv {
 	belle_sip_object_t base;
@@ -174,6 +186,7 @@ struct belle_sip_resolver_results {
 	bctbx_list_t *srv_list;
 	char *name;
 	uint32_t ttl;
+	uint8_t remembered; /* the addresses are the last good ones of the host, not an answer from DNS */
 };
 
 static void belle_sip_resolver_results_destroy(belle_sip_resolver_results_t *obj) {
@@ -239,6 +252,10 @@ int belle_sip_resolver_results_get_ttl(const belle_sip_resolver_results_t *obj) 
 
 const char *belle_sip_resolver_results_get_name(const belle_sip_resolver_results_t *obj) {
 	return obj->name;
+}
+
+int belle_sip_resolver_results_is_remembered(const belle_sip_resolver_results_t *obj) {
+	return obj->remembered;
 }
 
 belle_sip_resolver_results_t *
@@ -342,6 +359,18 @@ struct belle_sip_dual_resolver_context {
 	uint8_t a_notified;
 	uint8_t aaaa_notified;
 	uint8_t pad[2];
+};
+
+/* Wraps the lookup of a host that has a remembered address. The source of the base is the timer of the wait. */
+struct belle_sip_last_good_resolver_context {
+	belle_sip_resolver_context_t base;
+	belle_sip_resolver_callback_t cb;
+	void *cb_data;
+	char *name;
+	int port;
+	int family;
+	belle_sip_resolver_context_t *lookup_ctx;
+	belle_sip_resolver_results_t *results;
 };
 
 void belle_sip_resolver_context_init(belle_sip_resolver_context_t *obj, belle_sip_stack_t *stack) {
@@ -651,10 +680,9 @@ static void simple_resolver_context_notify(belle_sip_resolver_context_t *obj) {
 	}
 }
 
-static void dual_resolver_context_notify(belle_sip_resolver_context_t *obj) {
-	belle_sip_dual_resolver_context_t *ctx = BELLE_SIP_DUAL_RESOLVER_CONTEXT(obj);
+static belle_sip_resolver_results_t *dual_resolver_context_take_results(belle_sip_dual_resolver_context_t *ctx) {
+	belle_sip_resolver_context_t *obj = BELLE_SIP_RESOLVER_CONTEXT(ctx);
 	struct addrinfo *results = ctx->aaaa_results;
-	belle_sip_resolver_results_t *result_obj;
 	if (obj->stack->ai_family_preference == AF_INET6) {
 		results = ai_list_append(results, ctx->a_results);
 	} else {
@@ -662,7 +690,12 @@ static void dual_resolver_context_notify(belle_sip_resolver_context_t *obj) {
 	}
 	ctx->a_results = NULL;
 	ctx->aaaa_results = NULL;
-	result_obj = belle_sip_resolver_results_create(ctx->name, results, NULL, BELLE_SIP_RESOLVER_CONTEXT(obj)->min_ttl);
+	return belle_sip_resolver_results_create(ctx->name, results, NULL, obj->min_ttl);
+}
+
+static void dual_resolver_context_notify(belle_sip_resolver_context_t *obj) {
+	belle_sip_dual_resolver_context_t *ctx = BELLE_SIP_DUAL_RESOLVER_CONTEXT(obj);
+	belle_sip_resolver_results_t *result_obj = dual_resolver_context_take_results(ctx);
 	ctx->cb(ctx->cb_data, result_obj);
 	belle_sip_object_unref(result_obj);
 }
@@ -689,6 +722,22 @@ static void combined_resolver_context_notify(belle_sip_resolver_context_t *obj) 
 	ctx->final_results = NULL;
 	ctx->srv_results = NULL;
 	combined_resolver_context_cleanup(ctx);
+}
+
+static void last_good_resolver_context_release_lookup(belle_sip_last_good_resolver_context_t *ctx) {
+	if (ctx->lookup_ctx) {
+		belle_sip_object_unref(ctx->lookup_ctx);
+		ctx->lookup_ctx = NULL;
+	}
+}
+
+static void last_good_resolver_context_notify(belle_sip_resolver_context_t *obj) {
+	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(obj);
+	belle_sip_resolver_results_t *results = ctx->results;
+	ctx->results = NULL;
+	belle_sip_main_loop_remove_source(obj->stack->ml, (belle_sip_source_t *)obj);
+	ctx->cb(ctx->cb_data, results);
+	belle_sip_object_unref(results);
 }
 
 static void append_dns_result(belle_sip_simple_resolver_context_t *ctx,
@@ -1554,6 +1603,12 @@ static void belle_sip_dual_resolver_context_destroy(belle_sip_dual_resolver_cont
 	}
 }
 
+static void belle_sip_last_good_resolver_context_destroy(belle_sip_last_good_resolver_context_t *obj) {
+	last_good_resolver_context_release_lookup(obj);
+	if (obj->results) belle_sip_object_unref(obj->results);
+	belle_sip_free(obj->name);
+}
+
 static void simple_resolver_context_cancel(belle_sip_resolver_context_t *obj) {
 	belle_sip_main_loop_remove_source(obj->stack->ml, (belle_sip_source_t *)obj);
 }
@@ -1597,6 +1652,13 @@ static void dual_resolver_context_cancel(belle_sip_resolver_context_t *obj) {
 	}
 }
 
+static void last_good_resolver_context_cancel(belle_sip_resolver_context_t *obj) {
+	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(obj);
+	belle_sip_main_loop_remove_source(obj->stack->ml, (belle_sip_source_t *)obj);
+	if (ctx->lookup_ctx) belle_sip_resolver_context_cancel(ctx->lookup_ctx);
+	last_good_resolver_context_release_lookup(ctx);
+}
+
 BELLE_SIP_DECLARE_NO_IMPLEMENTED_INTERFACES(belle_sip_resolver_context_t);
 BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_BEGIN(belle_sip_resolver_context_t){
     BELLE_SIP_VPTR_INIT(belle_sip_resolver_context_t, belle_sip_source_t, TRUE), (belle_sip_object_destroy_t)NULL, NULL,
@@ -1624,6 +1686,14 @@ BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_BEGIN(belle_sip_combined_resolver_context_t){
      BELLE_SIP_DEFAULT_BUFSIZE_HINT},
     combined_resolver_context_cancel,
     combined_resolver_context_notify} BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_END
+
+    BELLE_SIP_DECLARE_NO_IMPLEMENTED_INTERFACES(belle_sip_last_good_resolver_context_t);
+BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_BEGIN(belle_sip_last_good_resolver_context_t){
+    {BELLE_SIP_VPTR_INIT(belle_sip_last_good_resolver_context_t, belle_sip_resolver_context_t, TRUE),
+     (belle_sip_object_destroy_t)belle_sip_last_good_resolver_context_destroy, NULL, NULL,
+     BELLE_SIP_DEFAULT_BUFSIZE_HINT},
+    last_good_resolver_context_cancel,
+    last_good_resolver_context_notify} BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_END
 
     static char *srv_prefix_from_service_and_transport(const char *service, const char *transport) {
 	if (service == NULL) service = "sip";
@@ -1720,10 +1790,9 @@ static void srv_resolve_a(belle_sip_combined_resolver_context_t *obj, belle_sip_
 	belle_sip_message("Starting A/AAAA query for srv result [%s]", srv->target);
 	srv->root_resolver = obj;
 	/* take a ref of the srv object because the A resolution may terminate synchronously and destroy the srv
-	 object before to store the returned value of belle_sip_stack_resolve_a(). That would lead to an invalid write */
+	 object before to store the returned value of resolve_a_from_dns(). That would lead to an invalid write */
 	belle_sip_object_ref(srv);
-	srv->a_resolver =
-	    belle_sip_stack_resolve_a(obj->base.stack, srv->target, srv->port, obj->family, process_a_from_srv, srv);
+	srv->a_resolver = resolve_a_from_dns(obj->base.stack, srv->target, srv->port, obj->family, process_a_from_srv, srv);
 	if (srv->a_resolver) {
 		belle_sip_object_ref(srv->a_resolver);
 	}
@@ -1747,6 +1816,16 @@ static void process_srv_results(void *data, const char *name, belle_sip_list_t *
 		belle_sip_list_t *elem;
 
 		if (ctx->a_fallback_ctx) {
+			/* With the last good fallback on, keep the address of the host that this lookup already has while it waits
+			 * for the other family: if the SRV targets give none, it's better than a remembered one. */
+			belle_sip_resolver_results_t *partial =
+			    ctx->base.stack->dns_last_good ? take_partial_results(ctx->a_fallback_ctx) : NULL;
+			if (partial) {
+				ctx->a_fallback_results = partial->ai_list;
+				partial->ai_list = NULL;
+				ctx->a_fallback_ttl = partial->ttl;
+				belle_sip_object_unref(partial);
+			}
 			ctx->a_fallback_completed = TRUE; /* we don't need a/aaaa fallback anymore.*/
 			belle_sip_resolver_context_cancel(ctx->a_fallback_ctx);
 			belle_sip_object_unref(ctx->a_fallback_ctx);
@@ -1776,7 +1855,7 @@ static void process_srv_results(void *data, const char *name, belle_sip_list_t *
 /**
  * Perform combined SRV + A / AAAA resolution.
  **/
-belle_sip_resolver_context_t *belle_sip_stack_resolve(belle_sip_stack_t *stack,
+static belle_sip_resolver_context_t *resolve_from_dns(belle_sip_stack_t *stack,
                                                       const char *service,
                                                       const char *transport,
                                                       const char *name,
@@ -1804,8 +1883,8 @@ belle_sip_resolver_context_t *belle_sip_stack_resolve(belle_sip_stack_t *stack,
 			belle_sip_object_ref(ctx->srv_ctx);
 		}
 		/*In parallel and in case of no SRV result, perform A query */
-		ctx->a_fallback_ctx = belle_sip_stack_resolve_a(ctx->base.stack, ctx->name, ctx->port, ctx->family,
-		                                                process_a_fallback_result, ctx);
+		ctx->a_fallback_ctx =
+		    resolve_a_from_dns(ctx->base.stack, ctx->name, ctx->port, ctx->family, process_a_fallback_result, ctx);
 		if (ctx->a_fallback_ctx) belle_sip_object_ref(ctx->a_fallback_ctx);
 		if (ctx->base.notified) {
 			belle_sip_object_unref(ctx);
@@ -1943,7 +2022,7 @@ static belle_sip_resolver_context_t *belle_sip_stack_resolve_dual(
 	return BELLE_SIP_RESOLVER_CONTEXT(ctx);
 }
 
-belle_sip_resolver_context_t *belle_sip_stack_resolve_a(
+static belle_sip_resolver_context_t *resolve_a_from_dns(
     belle_sip_stack_t *stack, const char *name, int port, int family, belle_sip_resolver_callback_t cb, void *data) {
 	struct addrinfo *res = bctbx_ip_address_to_addrinfo(family, SOCK_STREAM, name, port);
 	if (res == NULL) {
@@ -1967,6 +2046,190 @@ belle_sip_resolver_context_t *belle_sip_stack_resolve_a(
 		belle_sip_object_unref(results);
 	}
 	return NULL;
+}
+
+/* Returns the usable addresses that the stack remembers for this host, in the shape of an answer from DNS, or NULL. */
+static belle_sip_resolver_results_t *
+get_remembered_results(belle_sip_stack_t *stack, const char *name, int port, int family, const char *lookup_status) {
+	struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	belle_sip_resolver_results_t *results;
+	struct addrinfo *ai_list = NULL;
+	int64_t age = 0;
+	int i, count;
+
+	/* The fallback may have been turned off, or the addresses may have expired, since the lookup started. */
+	if (!stack->dns_last_good) return NULL;
+	count = belle_sip_dns_last_good_get(stack->dns_last_good, name, addresses, &age);
+	for (i = 0; i < count; ++i) {
+		char ip[INET_ADDRSTRLEN];
+		if (!inet_ntop(AF_INET, (void *)&addresses[i], ip, sizeof(ip))) continue;
+		/* Like DNS answers: IPv4 is mapped to IPv6 unless the caller asks for IPv4. */
+		ai_list = ai_list_append(
+		    ai_list, bctbx_ip_address_to_addrinfo(family == AF_INET ? AF_INET : AF_INET6, SOCK_STREAM, ip, port));
+	}
+	if (!ai_list) return NULL;
+	/* Horizon parses this line (CALL-2153): don't change its text. It must not contain the address. */
+	belle_sip_error("DNS last good fallback: using the remembered address of [%s], age [%lld] s, lookup [%s]", name,
+	                (long long)age, lookup_status);
+	results = belle_sip_resolver_results_create(name, ai_list, NULL, belle_sip_remembered_answer_ttl);
+	results->remembered = TRUE;
+	return results;
+}
+
+/* Takes the fresh addresses of the host itself that a lookup in progress already has. Returns NULL if there is none. */
+static belle_sip_resolver_results_t *take_partial_results(belle_sip_resolver_context_t *obj) {
+	if (BELLE_SIP_OBJECT_IS_INSTANCE_OF(obj, belle_sip_combined_resolver_context_t)) {
+		belle_sip_combined_resolver_context_t *ctx = BELLE_SIP_COMBINED_RESOLVER_CONTEXT(obj);
+		if (ctx->a_fallback_results) {
+			struct addrinfo *ai_list = ctx->a_fallback_results;
+			ctx->a_fallback_results = NULL;
+			return belle_sip_resolver_results_create(ctx->name, ai_list, NULL, ctx->a_fallback_ttl);
+		}
+		if (ctx->a_fallback_ctx) return take_partial_results(ctx->a_fallback_ctx);
+	} else if (BELLE_SIP_OBJECT_IS_INSTANCE_OF(obj, belle_sip_dual_resolver_context_t)) {
+		belle_sip_dual_resolver_context_t *ctx = BELLE_SIP_DUAL_RESOLVER_CONTEXT(obj);
+		if (ctx->a_results || ctx->aaaa_results) return dual_resolver_context_take_results(ctx);
+	}
+	return NULL;
+}
+
+static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_results_t *results) {
+	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
+
+	last_good_resolver_context_release_lookup(ctx);
+	if (!results->ai_list) {
+		ctx->results = get_remembered_results(ctx->base.stack, ctx->name, ctx->port, ctx->family, "failed");
+	}
+	if (!ctx->results) ctx->results = (belle_sip_resolver_results_t *)belle_sip_object_ref(results);
+	belle_sip_resolver_context_notify(BELLE_SIP_RESOLVER_CONTEXT(ctx));
+}
+
+static int last_good_resolver_wait_timeout(void *data, unsigned int event) {
+	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
+
+	if (ctx->lookup_ctx) ctx->results = take_partial_results(ctx->lookup_ctx);
+	if (!ctx->results) {
+		ctx->results = get_remembered_results(ctx->base.stack, ctx->name, ctx->port, ctx->family, "timeout");
+	}
+	/* The addresses expired during the wait: leave the lookup go on until its own limits. */
+	if (!ctx->results) return BELLE_SIP_STOP;
+
+	if (ctx->lookup_ctx) belle_sip_resolver_context_cancel(ctx->lookup_ctx);
+	last_good_resolver_context_release_lookup(ctx);
+	belle_sip_resolver_context_notify(BELLE_SIP_RESOLVER_CONTEXT(ctx));
+	return BELLE_SIP_STOP;
+}
+
+/* The lookup that the caller asked for, SRV included if service isn't NULL. Only this one, and not those that it runs
+ * inside, can give the remembered addresses of the host. */
+static belle_sip_resolver_context_t *resolve_with_last_good(belle_sip_stack_t *stack,
+                                                            const char *service,
+                                                            const char *transport,
+                                                            const char *name,
+                                                            int port,
+                                                            int family,
+                                                            belle_sip_resolver_callback_t cb,
+                                                            void *data) {
+	belle_sip_last_good_resolver_context_t *ctx = belle_sip_object_new(belle_sip_last_good_resolver_context_t);
+	belle_sip_resolver_context_t *lookup_ctx;
+
+	belle_sip_resolver_context_init((belle_sip_resolver_context_t *)ctx, stack);
+	belle_sip_object_ref(ctx); /*we don't want the object to be destroyed until the end of this function*/
+	ctx->cb = cb;
+	ctx->cb_data = data;
+	ctx->name = belle_sip_strdup(name);
+	ctx->port = port;
+	ctx->family = family;
+	belle_sip_object_set_name((belle_sip_object_t *)ctx, ctx->name);
+	belle_sip_socket_source_init((belle_sip_source_t *)ctx, (belle_sip_source_func_t)last_good_resolver_wait_timeout,
+	                             ctx, -1, BELLE_SIP_EVENT_TIMEOUT,
+	                             belle_sip_dns_last_good_get_wait_ms(stack->dns_last_good));
+	belle_sip_main_loop_add_source(stack->ml, (belle_sip_source_t *)ctx);
+	/* Take a ref for the entire duration of the DNS procedure, it will be released when it is finished */
+	belle_sip_object_ref(ctx);
+	if (service) {
+		lookup_ctx =
+		    resolve_from_dns(stack, service, transport, name, port, family, last_good_resolver_lookup_done, ctx);
+	} else {
+		lookup_ctx = resolve_a_from_dns(stack, name, port, family, last_good_resolver_lookup_done, ctx);
+	}
+	if (lookup_ctx) ctx->lookup_ctx = (belle_sip_resolver_context_t *)belle_sip_object_ref(lookup_ctx);
+	if (ctx->base.notified) {
+		belle_sip_object_unref(ctx);
+		return NULL;
+	}
+	belle_sip_object_unref(ctx);
+	return BELLE_SIP_RESOLVER_CONTEXT(ctx);
+}
+
+static int has_remembered_addresses(const belle_sip_stack_t *stack, const char *name) {
+	return stack->dns_last_good && belle_sip_dns_last_good_get(stack->dns_last_good, name, NULL, NULL) > 0;
+}
+
+belle_sip_resolver_context_t *belle_sip_stack_resolve(belle_sip_stack_t *stack,
+                                                      const char *service,
+                                                      const char *transport,
+                                                      const char *name,
+                                                      int port,
+                                                      int family,
+                                                      belle_sip_resolver_callback_t cb,
+                                                      void *data) {
+	if (has_remembered_addresses(stack, name)) {
+		return resolve_with_last_good(stack, service ? service : "sip", transport, name, port, family, cb, data);
+	}
+	return resolve_from_dns(stack, service, transport, name, port, family, cb, data);
+}
+
+belle_sip_resolver_context_t *belle_sip_stack_resolve_a(
+    belle_sip_stack_t *stack, const char *name, int port, int family, belle_sip_resolver_callback_t cb, void *data) {
+	if (has_remembered_addresses(stack, name)) {
+		return resolve_with_last_good(stack, NULL, NULL, name, port, family, cb, data);
+	}
+	return resolve_a_from_dns(stack, name, port, family, cb, data);
+}
+
+static int add_ipv4_address(struct in_addr *addresses, int count, const struct addrinfo *ai) {
+	struct sockaddr_storage addr;
+	socklen_t addrlen = sizeof(addr);
+	int i;
+
+	/* With IPv6 on, IPv4 addresses are mapped to IPv6. */
+	bctbx_sockaddr_remove_v4_mapping(ai->ai_addr, (struct sockaddr *)&addr, &addrlen);
+	if (addr.ss_family != AF_INET || count == BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES) return count;
+	for (i = 0; i < count; ++i) {
+		if (addresses[i].s_addr == ((struct sockaddr_in *)&addr)->sin_addr.s_addr) return count;
+	}
+	addresses[count] = ((struct sockaddr_in *)&addr)->sin_addr;
+	return count + 1;
+}
+
+void belle_sip_stack_dns_last_good_confirm(belle_sip_stack_t *stack,
+                                           const belle_sip_resolver_results_t *results,
+                                           const struct addrinfo *connected,
+                                           int by_tls_handshake) {
+	struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	struct addrinfo *ai;
+	int count = 0;
+
+	if (!stack->dns_last_good || !results) return;
+	/* The addresses that come from SRV records belong to other hosts and ports. */
+	if (results->srv_list) return;
+	/* Otherwise an address would confirm itself forever while DNS fails. */
+	if (results->remembered && !by_tls_handshake) return;
+	/* Nothing was looked up if the name is an IP address. */
+	ai = bctbx_ip_address_to_addrinfo(AF_UNSPEC, SOCK_STREAM, results->name, 0);
+	if (ai) {
+		bctbx_freeaddrinfo(ai);
+		return;
+	}
+
+	if (connected) count = add_ipv4_address(addresses, count, connected);
+	for (ai = results->ai_list; ai != NULL; ai = ai->ai_next) {
+		count = add_ipv4_address(addresses, count, ai);
+	}
+	if (count > 0) {
+		belle_sip_dns_last_good_set(stack->dns_last_good, results->name, addresses, count, results->remembered);
+	}
 }
 
 belle_sip_resolver_context_t *belle_sip_stack_resolve_srv(belle_sip_stack_t *stack,

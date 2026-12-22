@@ -389,6 +389,7 @@ static void tls_channel_close(belle_sip_tls_channel_t *obj) {
 	stream_channel_close((belle_sip_stream_channel_t *)obj);
 	belle_sip_tls_channel_deinit_bctbx_ssl(obj);
 	obj->socket_connected = 0;
+	obj->base.base.tls_peer_verified = FALSE;
 }
 
 static void tls_channel_uninit(belle_sip_tls_channel_t *obj) {
@@ -524,6 +525,8 @@ static int tls_process_handshake(belle_sip_channel_t *obj) {
 	}
 
 	if (err == 0) {
+		obj->tls_peer_verified = TRUE;
+		if (obj->lp) belle_sip_stack_dns_last_good_confirm(obj->stack, obj->resolver_results, obj->current_peer, TRUE);
 		belle_sip_source_set_timeout_int64((belle_sip_source_t *)obj, -1);
 		belle_sip_channel_set_ready(obj, (struct sockaddr *)&channel->ss, channel->socklen);
 	} else if (err == BCTBX_ERROR_NET_WANT_READ || err == BCTBX_ERROR_NET_WANT_WRITE) {

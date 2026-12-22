@@ -101,6 +101,14 @@ void NatPolicy::clearResolverContexts() {
 	}
 }
 
+/* An answer that DNS didn't give is good for one use only: the next one asks DNS again. */
+void NatPolicy::dropRememberedResults() {
+	if (mResolverResults && belle_sip_resolver_results_is_remembered(mResolverResults)) {
+		belle_sip_object_unref(mResolverResults);
+		mResolverResults = nullptr;
+	}
+}
+
 /* Simply cancel pending DNS resoltion, as the core is going to shutdown.*/
 void NatPolicy::release() {
 	clearResolverContexts();
@@ -205,6 +213,7 @@ void NatPolicy::stunServerResolved(belle_sip_resolver_results_t *results) {
 		ms_message("Stun server resolution successful.");
 		belle_sip_object_ref(results);
 		mResolverResults = results;
+		getCore()->getCCore()->sal->confirmDnsLastGood(results);
 	} else {
 		ms_warning("Stun server resolution failed.");
 	}
@@ -222,7 +231,9 @@ void NatPolicy::stunServerResolved(belle_sip_resolver_results_t *results) {
 	auto copyOfResultFunctions = mResolverResultsFunctions;
 	for (auto &p : copyOfResultFunctions)
 		p.second(ais);
-	mResolverResultsFunctions.clear();
+	/* Keep the functions that were added meanwhile: with a remembered answer, they wait for a new resolution. */
+	for (auto &p : copyOfResultFunctions)
+		mResolverResultsFunctions.erase(p.first);
 	unref();
 }
 
@@ -269,6 +280,7 @@ const struct addrinfo *NatPolicy::getStunServerAddrinfo() {
 	 *  - if no cached value exists, block for a short time; this case must be unprobable because the resolution will be
 	 * asked each time the stun server value is changed.
 	 */
+	dropRememberedResults();
 	if (stunServerActivated() && (mResolverResults == nullptr)) {
 		int wait_ms = 0;
 		int wait_limit = 1000;
@@ -284,6 +296,7 @@ const struct addrinfo *NatPolicy::getStunServerAddrinfo() {
 
 NatPolicy::AsyncHandle
 NatPolicy::getStunServerAddrinfoAsync(const std::function<void(const struct addrinfo *)> &onResults) {
+	dropRememberedResults();
 	if (stunServerActivated() && (mResolverResults == nullptr)) {
 		/* need to request resolution */
 		mResolverResultsFunctions[++sAsyncHandleGenerator] = onResults;
