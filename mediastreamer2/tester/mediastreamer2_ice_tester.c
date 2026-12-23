@@ -241,6 +241,17 @@ static void ice_binding_request_credentials(void) {
 	ice_context_uninit(&ctx);
 }
 
+static void ice_unknown_candidate_type(void) {
+	IceContext ctx;
+
+	ice_context_init(&ctx);
+	BC_ASSERT_PTR_NULL(ice_add_remote_candidate(ctx.cl, "unknown", AF_INET, "192.0.2.1", 5000, 1, 1, "2", FALSE));
+	BC_ASSERT_PTR_NULL(ice_add_local_candidate(ctx.cl, "unknown", AF_INET, "192.0.2.1", 5000, 1, NULL));
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 1, int, "%d");
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->local_candidates), 1, int, "%d");
+	ice_context_uninit(&ctx);
+}
+
 static int ice_tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -254,6 +265,7 @@ static int ice_tester_after_all(void) {
 static test_t tests[] = {
     TEST_NO_TAG("STUN message parsing", stun_message_parsing),
     TEST_NO_TAG("ICE binding request credentials", ice_binding_request_credentials),
+    TEST_NO_TAG("ICE candidate with an unknown type", ice_unknown_candidate_type),
 };
 
 test_suite_t ice_test_suite = {

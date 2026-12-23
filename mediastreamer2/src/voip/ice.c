@@ -3294,6 +3294,7 @@ IceCandidate *ice_add_local_candidate(IceCheckList *cl,
 	}
 
 	candidate = ice_candidate_new(type, family, ip, port, componentID);
+	if (candidate == NULL) return NULL;
 	if (candidate->base == NULL) candidate->base = base;
 
 	elem = bctbx_list_find_custom(cl->local_candidates, (bctbx_compare_func)ice_compare_candidates, candidate);
@@ -3373,6 +3374,7 @@ IceCandidate *ice_add_remote_candidate(IceCheckList *cl,
 	}
 
 	candidate = ice_candidate_new(type, family, ip, port, componentID);
+	if (candidate == NULL) return NULL;
 	/* If the priority is 0, compute it. It is used for debugging purpose in mediastream to set priorities of remote
 	 * candidates. */
 	if (priority != 0) candidate->priority = priority;
