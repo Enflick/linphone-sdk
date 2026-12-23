@@ -166,6 +166,7 @@ endif()
 
 if(NOT WIN32)
 	list(APPEND SOURCE_FILES_CXX mediastreamer2_turn_tcp_tester.cpp)
+	list(APPEND SOURCE_FILES_CXX mediastreamer2_ice_tester.cpp)
 endif()
 
 set(SOURCE_FILES_OBJC )

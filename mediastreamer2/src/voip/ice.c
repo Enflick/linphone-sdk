@@ -36,6 +36,9 @@
 
 #define ICE_MAX_NB_CANDIDATES 32
 #define ICE_MAX_NB_CANDIDATE_PAIRS 128
+/* The candidates of the remote SDP, plus one peer reflexive candidate for each pair that the remote side checks: behind
+ * some NATs each check comes from a new address. */
+#define ICE_MAX_NB_REMOTE_CANDIDATES (ICE_MAX_NB_CANDIDATES + ICE_MAX_NB_CANDIDATE_PAIRS)
 
 #define ICE_MIN_COMPONENTID 1
 #define ICE_MAX_COMPONENTID 256
@@ -2528,6 +2531,13 @@ ice_discover_peer_reflexive_candidate(IceCheckList *cl, const IceCandidatePair *
 		/* Add peer reflexive candidate to the local candidates list. */
 		candidate = ice_add_local_candidate(cl, "prflx", taddr.family, taddr.ip, taddr.port, pair->local->componentID,
 		                                    pair->local);
+		if (candidate == NULL) {
+			/* The local candidates list is full. The check did succeed on this pair, so go on with the pair itself as
+			 * the valid pair, as when the mapped address is the one of the local candidate. */
+			ms_warning("ice: Could not add peer reflexive candidate %s for componentID %d, use the checked pair instead",
+			           taddr_str, pair->local->componentID);
+			return pair->local;
+		}
 		ice_compute_candidate_foundation(candidate, cl);
 	} else {
 		candidate = (IceCandidate *)elem->data;
@@ -3365,8 +3375,8 @@ IceCandidate *ice_add_remote_candidate(IceCheckList *cl,
 	bctbx_list_t *elem;
 	IceCandidate *candidate;
 
-	if (bctbx_list_size(cl->local_candidates) >= ICE_MAX_NB_CANDIDATES) {
-		ms_error("ice: Candidate list limited to %d candidates", ICE_MAX_NB_CANDIDATES);
+	if (bctbx_list_size(cl->remote_candidates) >= ICE_MAX_NB_REMOTE_CANDIDATES) {
+		ms_error("ice: Remote candidate list limited to %d candidates", ICE_MAX_NB_REMOTE_CANDIDATES);
 		return NULL;
 	}
 
@@ -3457,6 +3467,12 @@ void ice_add_losing_pair(IceCheckList *cl,
 			added_missing_relay_candidate = TRUE;
 			lr.local = ice_add_local_candidate(cl, "relay", local_family, local_addr, local_port, componentID,
 			                                   srflx_elem->data);
+			if (lr.local == NULL) {
+				/* The local candidates list is full: without a local candidate there is no pair to add. */
+				ms_warning("ice: Could not add missing local candidate %s:relay for componentID %u", taddr_str,
+				           (unsigned int)componentID);
+				return;
+			}
 			ice_compute_candidate_foundation(lr.local, cl);
 		} else {
 			ms_warning("ice: Local candidate %s should have been found", taddr_str);
