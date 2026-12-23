@@ -2638,6 +2638,7 @@ static void last_good_udp_channel(void) {
 	/* The channel moves to another address, which never answers. The response of the first one doesn't count for it,
 	 * even when DNS gives it a second time. */
 	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "127.0.0.2");
+	fake_dns_server_set_delay(t->dns, LAST_GOOD_HOST, FakeDnsA, 200); /* or it could end before the state is checked */
 	for (i = 0; i < 2; ++i) {
 		last_good_expire_dns_ttl(channel);
 		belle_sip_channel_check_dns_reusability(channel);
@@ -2687,6 +2688,7 @@ static void last_good_lookup_while_connecting(void) {
 	BC_ASSERT_EQUAL(select((int)server + 1, &set, NULL, NULL, &timeout), 1, int, "%d");
 
 	/* Once it's connected, the next check looks the host up. */
+	fake_dns_server_set_delay(t->dns, LAST_GOOD_HOST, FakeDnsA, 200); /* or it could end before the state is checked */
 	belle_sip_channel_check_dns_reusability(channel);
 	BC_ASSERT_EQUAL(belle_sip_channel_get_state(channel), BELLE_SIP_CHANNEL_RES_IN_PROGRESS, int, "%d");
 	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
