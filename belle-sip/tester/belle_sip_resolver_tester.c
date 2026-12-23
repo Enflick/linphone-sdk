@@ -2343,7 +2343,8 @@ static void last_good_localhost_engine(unsigned char dns_engine) {
 		last_good_resolve_without_answer(t, AF_INET, FALSE);
 		last_good_check_remembered(t, "127.0.0.1", LAST_GOOD_PORT, AF_INET, "timeout");
 
-		/* DNS Service answers that localhost has no SRV records, so its own address is used for TURN. */
+		/* localhost has no SRV records. DNS Service gives the same error for a failed query, so for TURN, the address
+		 * that came from SRV is used, not the fresh one of the host. */
 		snprintf(content, sizeof(content), LAST_GOOD_HEADER "_turn._udp.localhost %lld 192.0.2.1:443\n",
 		         (long long)time(NULL));
 		last_good_write_file(t, content);
@@ -2351,7 +2352,7 @@ static void last_good_localhost_engine(unsigned char dns_engine) {
 		t->service = "turn";
 		t->transport = "udp";
 		last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
-		last_good_check_fresh(t, "127.0.0.1", 3478, AF_INET);
+		last_good_check_remembered(t, "192.0.2.1", 443, AF_INET, "failed");
 	}
 	last_good_tester_destroy(t);
 }

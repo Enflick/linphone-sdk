@@ -1014,7 +1014,7 @@ static void dns_service_query_record_cb(DNSServiceRef dns_service,
 	if (errorCode != kDNSServiceErr_NoError) {
 		if (errorCode == kDNSServiceErr_NoSuchRecord) {
 			belle_sip_message("%s : resolving %s : no such record", __FUNCTION__, fullname);
-			ctx->no_record = TRUE; /* also when the name doesn't exist */
+			/* ctx->no_record stays unset: DNS Service also gives this error when the server answers SERVFAIL. */
 		} else {
 			belle_sip_error("%s : resolving %s got error %d", __FUNCTION__, fullname, errorCode);
 		}
