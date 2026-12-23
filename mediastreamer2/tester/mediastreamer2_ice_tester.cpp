@@ -48,6 +48,8 @@ namespace {
 
 /* Same value as ICE_MAX_NB_CANDIDATES in ice.c. */
 constexpr int kMaxCandidates = 32;
+/* Same value as ICE_MAX_NB_REMOTE_CANDIDATES in ice.c. */
+constexpr int kMaxRemoteCandidates = 160;
 constexpr int kTimeoutMs = 5000;
 constexpr int kPollIntervalUs = 5000;
 
@@ -540,6 +542,30 @@ static void nomination_from_new_address_with_full_list(void) {
 	checkSelectedPair(a, a.host, ICT_PeerReflexiveCandidate, a.secondPeerPort);
 }
 
+/*
+ * The remote candidates have their own limit, whatever the size of the local list: 160 are kept and the next one is
+ * refused. Without the fix they are all refused as soon as the local list is full.
+ */
+static void remote_candidate_limit_with_full_list(void) {
+	Agent a;
+	if (!agentStart(a, kMaxCandidates, false)) return;
+	BC_ASSERT_EQUAL(a.remoteCount(), 1, int, "%d");
+
+	int refused = 0;
+	for (int i = 1; i < kMaxRemoteCandidates; i++) {
+		if (ice_add_remote_candidate(a.cl, "prflx", AF_INET, kPeerSrflxIp, 20000 + i, ICE_RTP_COMPONENT_ID,
+		                             kPeerPriority, "4", FALSE) == NULL)
+			refused++;
+	}
+	BC_ASSERT_EQUAL(refused, 0, int, "%d");
+	BC_ASSERT_EQUAL(a.remoteCount(), kMaxRemoteCandidates, int, "%d");
+
+	BC_ASSERT_PTR_NULL(ice_add_remote_candidate(a.cl, "prflx", AF_INET, kPeerSrflxIp, 20000 + kMaxRemoteCandidates,
+	                                            ICE_RTP_COMPONENT_ID, kPeerPriority, "4", FALSE));
+	BC_ASSERT_EQUAL(a.remoteCount(), kMaxRemoteCandidates, int, "%d");
+	BC_ASSERT_EQUAL(a.localCount(), kMaxCandidates, int, "%d");
+}
+
 static int tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -558,6 +584,7 @@ static test_t tests[] = {
     TEST_NO_TAG("Losing pair with a missing relay candidate and one free candidate slot",
                 losing_pair_with_missing_relay_and_one_free_slot),
     TEST_NO_TAG("Nomination from a new address with a full candidate list", nomination_from_new_address_with_full_list),
+    TEST_NO_TAG("Remote candidate limit with a full candidate list", remote_candidate_limit_with_full_list),
 };
 
 test_suite_t ice_test_suite = {"ICE", tester_before_all, tester_after_all, NULL, NULL, sizeof(tests) / sizeof(tests[0]),

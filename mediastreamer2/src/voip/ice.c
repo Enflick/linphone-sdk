@@ -36,6 +36,9 @@
 
 #define ICE_MAX_NB_CANDIDATES 32
 #define ICE_MAX_NB_CANDIDATE_PAIRS 128
+/* The candidates of the remote SDP, plus one peer reflexive candidate for each pair that the remote side checks: behind
+ * some NATs each check comes from a new address. */
+#define ICE_MAX_NB_REMOTE_CANDIDATES (ICE_MAX_NB_CANDIDATES + ICE_MAX_NB_CANDIDATE_PAIRS)
 
 #define ICE_MIN_COMPONENTID 1
 #define ICE_MAX_COMPONENTID 256
@@ -3372,10 +3375,8 @@ IceCandidate *ice_add_remote_candidate(IceCheckList *cl,
 	bctbx_list_t *elem;
 	IceCandidate *candidate;
 
-	/* Not ICE_MAX_NB_CANDIDATES: this list had no limit of its own until now, and it can already go past 32, with the
-	 * candidates of the SDP plus one peer reflexive candidate per NAT mapping. */
-	if (bctbx_list_size(cl->remote_candidates) >= ICE_MAX_NB_CANDIDATE_PAIRS) {
-		ms_error("ice: Remote candidate list limited to %d candidates", ICE_MAX_NB_CANDIDATE_PAIRS);
+	if (bctbx_list_size(cl->remote_candidates) >= ICE_MAX_NB_REMOTE_CANDIDATES) {
+		ms_error("ice: Remote candidate list limited to %d candidates", ICE_MAX_NB_REMOTE_CANDIDATES);
 		return NULL;
 	}
 
