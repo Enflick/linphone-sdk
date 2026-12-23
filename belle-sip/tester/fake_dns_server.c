@@ -187,6 +187,8 @@ process_query(fake_dns_server_t *server, const uint8_t *query, size_t size, cons
 		rcode = 3;
 	} else if (rule->failure == FakeDnsRefused) {
 		rcode = 5;
+	} else if (rule->failure == FakeDnsServFail) {
+		rcode = 2;
 	}
 	put16(answer->packet + 2, 0x8580 | rcode); /* authoritative answer, recursion desired and available */
 	put16(answer->packet + 4, 1);

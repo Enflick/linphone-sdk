@@ -2323,6 +2323,7 @@ static void last_good_file_after_failover(void) {
 /* The only case with a fresh answer from DNS Service itself. */
 static void last_good_localhost_engine(unsigned char dns_engine) {
 	last_good_tester_t *t = last_good_tester_new(dns_engine);
+	char content[256];
 	t->host = "localhost";
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET, FALSE);
 	last_good_check_fresh(t, "127.0.0.1", LAST_GOOD_PORT, AF_INET);
@@ -2341,6 +2342,16 @@ static void last_good_localhost_engine(unsigned char dns_engine) {
 	} else {
 		last_good_resolve_without_answer(t, AF_INET, FALSE);
 		last_good_check_remembered(t, "127.0.0.1", LAST_GOOD_PORT, AF_INET, "timeout");
+
+		/* DNS Service answers that localhost has no SRV records, so its own address is used for TURN. */
+		snprintf(content, sizeof(content), LAST_GOOD_HEADER "_turn._udp.localhost %lld 192.0.2.1:443\n",
+		         (long long)time(NULL));
+		last_good_write_file(t, content);
+		last_good_new_stack(t, 0, 0);
+		t->service = "turn";
+		t->transport = "udp";
+		last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+		last_good_check_fresh(t, "127.0.0.1", 3478, AF_INET);
 	}
 	last_good_tester_destroy(t);
 }
@@ -2441,9 +2452,13 @@ static void last_good_turn_srv_and_host(void) {
 	last_good_resolve(t, t->host, 3478, AF_INET, FALSE);
 	last_good_check_remembered(t, "192.0.2.9", 3478, AF_INET, "failed");
 
-	/* On another network, DNS gives the address of the host but no SRV records. This answer is confirmed, as NatPolicy
-	 * does at once, but it must not displace the one that came from SRV. */
+	/* On another network, DNS gives the address of the host but no SRV records: the name of the SRV query doesn't
+	 * exist, or it has no such record. This answer is confirmed, as NatPolicy does at once, but it must not displace
+	 * the one that came from SRV. */
 	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "192.0.2.8");
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "192.0.2.8", 3478, AF_INET);
+	fake_dns_server_fail(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, FakeDnsEmpty);
 	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
 	last_good_check_fresh(t, "192.0.2.8", 3478, AF_INET);
 	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, NULL, FALSE);
@@ -2555,6 +2570,49 @@ static void last_good_turn_srv_without_address(void) {
 	fake_dns_server_answer(t->dns, LAST_GOOD_SRV_TARGET, FakeDnsA, 60, "203.0.113.1");
 	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
 	last_good_check_fresh(t, "203.0.113.1", 444, AF_INET);
+	last_good_tester_destroy(t);
+}
+
+/* The SRV query fails at once: DNS hasn't said that there are no SRV records. The address of the host arrives. */
+static void last_good_failed_turn_srv(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	const fake_dns_failure_t failures[] = {FakeDnsServFail, FakeDnsRefused};
+	long long now = (long long)time(NULL);
+	char content[512];
+	int i;
+
+	t->service = "turn";
+	t->transport = "udp";
+	last_good_remember_turn(t, 0);
+	last_good_break_dns(t, FakeDnsDrop);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "198.51.100.1");
+	for (i = 0; i < 2; ++i) {
+		fake_dns_server_fail(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, failures[i]);
+		last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+		last_good_check_remembered(t, "192.0.2.1", 443, AF_INET, "failed");
+		BC_ASSERT_LOWER(t->elapsed_ms, 2900, int, "%d"); /* when the lookup ends, not after the wait */
+	}
+
+	/* The lookup of the host still waits for AAAA at the end of the 3 s wait. */
+	fake_dns_server_fail(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, FakeDnsServFail);
+	fake_dns_server_set_delay(t->dns, LAST_GOOD_HOST, FakeDnsA, 1000);
+	last_good_resolve(t, t->host, 3478, AF_INET6, TRUE);
+	last_good_check_remembered(t, "::ffff:192.0.2.1", 443, AF_INET6, "timeout");
+	ASSERT_WAITED_3S(t);
+	fake_dns_server_set_delay(t->dns, LAST_GOOD_HOST, FakeDnsA, 0);
+
+	/* The fresh address of the host is used if the one that came from SRV is too old, or if there is none. */
+	snprintf(content, sizeof(content), LAST_GOOD_HEADER "%s %lld 192.0.2.9\n%s %lld 192.0.2.1:443\n", t->host, now,
+	         LAST_GOOD_TURN_SRV, now - 86400 - 100);
+	last_good_write_file(t, content);
+	last_good_new_stack(t, 0, 0);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "198.51.100.1", 3478, AF_INET);
+	snprintf(content, sizeof(content), LAST_GOOD_HEADER "%s %lld 192.0.2.9\n", t->host, now);
+	last_good_write_file(t, content);
+	last_good_new_stack(t, 0, 0);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "198.51.100.1", 3478, AF_INET);
 	last_good_tester_destroy(t);
 }
 
@@ -2858,6 +2916,7 @@ static test_t resolver_tests[] = {
     TEST_NO_TAG("DNS last good: TURN server found through SRV and its host", last_good_turn_srv_and_host),
     TEST_NO_TAG("DNS last good: slow SRV answer for TURN", last_good_slow_turn_srv),
     TEST_NO_TAG("DNS last good: SRV without address for TURN", last_good_turn_srv_without_address),
+    TEST_NO_TAG("DNS last good: failed SRV query for TURN", last_good_failed_turn_srv),
     TEST_NO_TAG("DNS last good: NAT64", last_good_nat64),
     TEST_NO_TAG("DNS last good: longest line", last_good_longest_line),
     TEST_NO_TAG("DNS last good: TCP channel", last_good_tcp_channel),

@@ -71,6 +71,7 @@ typedef struct belle_sip_last_good_resolver_context belle_sip_last_good_resolver
 static belle_sip_resolver_context_t *resolve_a_from_dns(
     belle_sip_stack_t *stack, const char *name, int port, int family, belle_sip_resolver_callback_t cb, void *data);
 static belle_sip_resolver_results_t *take_partial_results(belle_sip_resolver_context_t *obj);
+static void process_srv_results(void *data, const char *name, belle_sip_list_t *srv_results, uint32_t ttl);
 
 struct belle_sip_dns_srv {
 	belle_sip_object_t base;
@@ -188,6 +189,7 @@ struct belle_sip_resolver_results {
 	char *srv_name; /* where the last good fallback keeps these addresses, if they come from SRV records */
 	uint32_t ttl;
 	uint8_t remembered; /* the addresses are the last good ones of the host, not an answer from DNS */
+	uint8_t srv_unknown; /* the addresses are the host's own, but DNS hasn't answered that it has no SRV records */
 };
 
 static void belle_sip_resolver_results_destroy(belle_sip_resolver_results_t *obj) {
@@ -311,6 +313,7 @@ struct belle_sip_simple_resolver_context {
 	int family;
 	int flags;
 	uint64_t start_time;
+	unsigned char no_record; /* DNS has answered that there is no such record. Not set if the query failed. */
 #ifdef HAVE_MDNS
 	char *srv_prefix;
 	char *srv_name;
@@ -347,7 +350,7 @@ struct belle_sip_combined_resolver_context {
 	belle_sip_resolver_context_t *a_fallback_ctx;
 	int a_fallback_ttl;
 	unsigned char srv_completed;
-	unsigned char no_srv_records; /* the SRV query has ended without any: there are none, or it failed */
+	unsigned char no_srv_records; /* DNS has answered that there are none. Not set if the SRV query failed. */
 	unsigned char a_fallback_completed;
 	unsigned char final_results_from_srv;
 };
@@ -682,6 +685,10 @@ static void simple_resolver_context_notify(belle_sip_resolver_context_t *obj) {
 #endif /* HAVE_DNS_SERVICE */
 	) {
 		ctx->srv_list = srv_select_by_weight(ctx->srv_list);
+		/* The callback can't tell a failed query from one without records, and its signature is public. */
+		if (ctx->srv_cb == process_srv_results) {
+			BELLE_SIP_COMBINED_RESOLVER_CONTEXT(ctx->srv_cb_data)->no_srv_records = ctx->no_record && !ctx->srv_list;
+		}
 		ctx->srv_cb(ctx->srv_cb_data, ctx->name, ctx->srv_list, BELLE_SIP_RESOLVER_CONTEXT(obj)->min_ttl);
 	}
 }
@@ -726,6 +733,8 @@ static void combined_resolver_context_notify(belle_sip_resolver_context_t *obj) 
 	if (ctx->final_results_from_srv) {
 		results->srv_name = ctx->srv_name;
 		ctx->srv_name = NULL;
+	} else {
+		results->srv_unknown = !ctx->no_srv_records;
 	}
 	ctx->cb(ctx->cb_data, results);
 	belle_sip_object_unref(results);
@@ -840,6 +849,12 @@ static int resolver_process_data(belle_sip_simple_resolver_context_t *ctx, unsig
 						BELLE_SIP_RESOLVER_CONTEXT(ctx)->min_ttl = rr.ttl;
 				}
 			}
+		}
+		/* Without any record only: behind a CNAME, dns.c hides the failure of the second query. It also makes a
+		 * SERVFAIL answer by itself, when no server has answered. */
+		if (!error && dns_p_count(ans, DNS_S_AN) == 0 &&
+		    (dns_p_rcode(ans) == DNS_RC_NOERROR || dns_p_rcode(ans) == DNS_RC_NXDOMAIN)) {
+			ctx->no_record = TRUE;
 		}
 		free(ans);
 #if defined(USE_GETADDRINFO_FALLBACK) || defined(HAVE_MDNS)
@@ -999,6 +1014,7 @@ static void dns_service_query_record_cb(DNSServiceRef dns_service,
 	if (errorCode != kDNSServiceErr_NoError) {
 		if (errorCode == kDNSServiceErr_NoSuchRecord) {
 			belle_sip_message("%s : resolving %s : no such record", __FUNCTION__, fullname);
+			ctx->no_record = TRUE; /* also when the name doesn't exist */
 		} else {
 			belle_sip_error("%s : resolving %s got error %d", __FUNCTION__, fullname, errorCode);
 		}
@@ -1416,6 +1432,8 @@ static int _resolver_start_query(belle_sip_simple_resolver_context_t *ctx) {
 		DNSServiceErrorType error;
 		DNSServiceRef browse_ref;
 
+		/* Nobody answers in mDNS when there is no record, so silence can't be told from a failure. */
+		ctx->no_record = TRUE;
 		error = DNSServiceBrowse(&browse_ref, 0, 0, ctx->srv_prefix, ctx->srv_name,
 		                         (DNSServiceBrowseReply)resolver_process_mdns_browse, ctx);
 
@@ -1875,7 +1893,6 @@ static void process_srv_results(void *data, const char *name, belle_sip_list_t *
 		belle_sip_source_cancel((belle_sip_source_t *)ctx);
 	} else {
 		/* No SRV result. Possibly notify the a/aaaa fallback if already arrived*/
-		ctx->no_srv_records = TRUE;
 		ctx->srv_completed = TRUE;
 		combined_resolver_context_check_finished(ctx, ctx->base.min_ttl);
 	}
@@ -2164,19 +2181,16 @@ static int has_remembered_addresses(const belle_sip_stack_t *stack, const char *
 	return stack->dns_last_good && belle_sip_dns_last_good_get(stack->dns_last_good, name, NULL, NULL) > 0;
 }
 
-/* The host's own address only has the right port if the host has no SRV records. Unless the SRV query has ended without
- * any, what the stack remembers from them is better than this address, even a fresh one. */
-static int prefers_remembered_srv(const belle_sip_last_good_resolver_context_t *ctx) {
-	/* A lookup that ends before its context is stored gave no SRV records: that query couldn't even start, or the name
-	 * is an IP address. */
-	if (!ctx->srv_name || !ctx->lookup_ctx) return FALSE;
-	if (BELLE_SIP_COMBINED_RESOLVER_CONTEXT(ctx->lookup_ctx)->no_srv_records) return FALSE;
-	return has_remembered_addresses(ctx->base.stack, ctx->srv_name);
+/* The host's own address only has the right port if the host has no SRV records. Unless DNS has answered that there are
+ * none, what the stack remembers from them is better than this address, even a fresh one. */
+static int prefers_remembered_srv(const belle_sip_last_good_resolver_context_t *ctx, int srv_unknown) {
+	return srv_unknown && ctx->srv_name && has_remembered_addresses(ctx->base.stack, ctx->srv_name);
 }
 
 static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_results_t *results) {
 	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
-	int use_remembered = !results->ai_list || (!results->srv_name && prefers_remembered_srv(ctx));
+	/* This can run before ctx->lookup_ctx is set, so what is known about SRV comes with the results. */
+	int use_remembered = !results->ai_list || prefers_remembered_srv(ctx, results->srv_unknown);
 
 	last_good_resolver_context_release_lookup(ctx);
 	if (use_remembered) {
@@ -2189,7 +2203,9 @@ static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_result
 
 static int last_good_resolver_wait_timeout(void *data, unsigned int event) {
 	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
-	int prefers_srv = prefers_remembered_srv(ctx);
+	int srv_unknown =
+	    ctx->srv_name && ctx->lookup_ctx && !BELLE_SIP_COMBINED_RESOLVER_CONTEXT(ctx->lookup_ctx)->no_srv_records;
+	int prefers_srv = prefers_remembered_srv(ctx, srv_unknown);
 	belle_sip_resolver_results_t *partial = ctx->lookup_ctx ? take_partial_results(ctx->lookup_ctx) : NULL;
 
 	if (prefers_srv || !partial || !has_ipv4_address(partial->ai_list)) {

@@ -35,6 +35,7 @@ typedef enum fake_dns_failure {
 	FakeDnsEmpty,    /* no error and no record */
 	FakeDnsNxDomain, /* the name doesn't exist */
 	FakeDnsRefused,
+	FakeDnsServFail,
 	FakeDnsDrop /* never answer */
 } fake_dns_failure_t;
 
