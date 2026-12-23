@@ -347,6 +347,7 @@ struct belle_sip_combined_resolver_context {
 	belle_sip_resolver_context_t *a_fallback_ctx;
 	int a_fallback_ttl;
 	unsigned char srv_completed;
+	unsigned char no_srv_records; /* the SRV query has ended without any: there are none, or it failed */
 	unsigned char a_fallback_completed;
 	unsigned char final_results_from_srv;
 };
@@ -1845,7 +1846,7 @@ static void process_srv_results(void *data, const char *name, belle_sip_list_t *
 
 		if (ctx->a_fallback_ctx) {
 			/* With the last good fallback on, keep the address of the host that this lookup already has while it waits
-			 * for the other family: if the SRV targets give none, it's better than a remembered one. */
+			 * for the other family: if the SRV targets give none, it's better than a remembered one of the host. */
 			belle_sip_resolver_results_t *partial =
 			    ctx->base.stack->dns_last_good ? take_partial_results(ctx->a_fallback_ctx) : NULL;
 			if (partial) {
@@ -1874,6 +1875,7 @@ static void process_srv_results(void *data, const char *name, belle_sip_list_t *
 		belle_sip_source_cancel((belle_sip_source_t *)ctx);
 	} else {
 		/* No SRV result. Possibly notify the a/aaaa fallback if already arrived*/
+		ctx->no_srv_records = TRUE;
 		ctx->srv_completed = TRUE;
 		combined_resolver_context_check_finished(ctx, ctx->base.min_ttl);
 	}
@@ -2158,11 +2160,26 @@ static belle_sip_resolver_results_t *take_partial_results(belle_sip_resolver_con
 	return NULL;
 }
 
+static int has_remembered_addresses(const belle_sip_stack_t *stack, const char *name) {
+	return stack->dns_last_good && belle_sip_dns_last_good_get(stack->dns_last_good, name, NULL, NULL) > 0;
+}
+
+/* The host's own address only has the right port if the host has no SRV records. Unless the SRV query has ended without
+ * any, what the stack remembers from them is better than this address, even a fresh one. */
+static int prefers_remembered_srv(const belle_sip_last_good_resolver_context_t *ctx) {
+	/* A lookup that ends before its context is stored gave no SRV records: that query couldn't even start, or the name
+	 * is an IP address. */
+	if (!ctx->srv_name || !ctx->lookup_ctx) return FALSE;
+	if (BELLE_SIP_COMBINED_RESOLVER_CONTEXT(ctx->lookup_ctx)->no_srv_records) return FALSE;
+	return has_remembered_addresses(ctx->base.stack, ctx->srv_name);
+}
+
 static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_results_t *results) {
 	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
+	int use_remembered = !results->ai_list || (!results->srv_name && prefers_remembered_srv(ctx));
 
 	last_good_resolver_context_release_lookup(ctx);
-	if (!results->ai_list) {
+	if (use_remembered) {
 		ctx->results =
 		    get_remembered_results(ctx->base.stack, ctx->name, ctx->srv_name, ctx->port, ctx->family, "failed");
 	}
@@ -2172,10 +2189,10 @@ static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_result
 
 static int last_good_resolver_wait_timeout(void *data, unsigned int event) {
 	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
-
+	int prefers_srv = prefers_remembered_srv(ctx);
 	belle_sip_resolver_results_t *partial = ctx->lookup_ctx ? take_partial_results(ctx->lookup_ctx) : NULL;
 
-	if (!partial || !has_ipv4_address(partial->ai_list)) {
+	if (prefers_srv || !partial || !has_ipv4_address(partial->ai_list)) {
 		ctx->results =
 		    get_remembered_results(ctx->base.stack, ctx->name, ctx->srv_name, ctx->port, ctx->family, "timeout");
 	}
@@ -2184,8 +2201,10 @@ static int last_good_resolver_wait_timeout(void *data, unsigned int event) {
 	} else if (partial) {
 		/* Only IPv6 has arrived, which may not work on this network: try the remembered IPv4 addresses first. A SIP
 		 * channel goes on to the IPv6 ones if they fail. ICE doesn't, as it uses one address only: accepted. */
-		ctx->results->ai_list = ai_list_append(ctx->results->ai_list, partial->ai_list);
-		partial->ai_list = NULL;
+		if (!prefers_srv) {
+			ctx->results->ai_list = ai_list_append(ctx->results->ai_list, partial->ai_list);
+			partial->ai_list = NULL;
+		}
 		belle_sip_object_unref(partial);
 	}
 	/* The addresses expired during the wait: leave the lookup go on until its own limits. */
@@ -2238,10 +2257,6 @@ static belle_sip_resolver_context_t *resolve_with_last_good(belle_sip_stack_t *s
 	}
 	belle_sip_object_unref(ctx);
 	return BELLE_SIP_RESOLVER_CONTEXT(ctx);
-}
-
-static int has_remembered_addresses(const belle_sip_stack_t *stack, const char *name) {
-	return stack->dns_last_good && belle_sip_dns_last_good_get(stack->dns_last_good, name, NULL, NULL) > 0;
 }
 
 belle_sip_resolver_context_t *belle_sip_stack_resolve(belle_sip_stack_t *stack,
