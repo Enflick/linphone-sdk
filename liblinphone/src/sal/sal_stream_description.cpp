@@ -505,7 +505,10 @@ SalStreamDescription::addAcapsToConfiguration(const SalStreamConfiguration &base
 				} else if (capName.compare("ssrc") == 0) {
 					unsigned int rtpSsrc;
 					char rtcpName[256] = {0};
-					const auto nb = sscanf(capValue.c_str(), "%u cname:%s", &rtpSsrc, rtcpName);
+					// RFC 3550 (section 6.5) encodes SDES item lengths, CNAME included, on 8 bits:
+					// a CNAME cannot exceed 255 octets. A longer value comes from a non-compliant SDP,
+					// so it is silently truncated to 255 characters by the %255s width limit.
+					const auto nb = sscanf(capValue.c_str(), "%u cname:%255s", &rtpSsrc, rtcpName);
 					if (nb == 2) {
 						cfgAcaps.push_back(capIndex);
 						cfg.rtp_ssrc = rtpSsrc;
@@ -515,7 +518,7 @@ SalStreamDescription::addAcapsToConfiguration(const SalStreamConfiguration &base
 					}
 				}
 			}
-			cfg.acapIndexes.push_back(cfgAcaps);
+			if (!cfgAcaps.empty()) cfg.acapIndexes.push_back(cfgAcaps);
 			if (!mergeCfgLines && !cfg.dtls_fingerprint.empty() && (cfg.dtls_role != SalDtlsRoleInvalid) &&
 			    (cfg.rtp_ssrc != 0)) {
 				cfgList.push_back(cfg);
@@ -528,12 +531,18 @@ SalStreamDescription::addAcapsToConfiguration(const SalStreamConfiguration &base
 				std::list<unsigned int> cfgAcaps;
 				if (capName.compare("zrtp-hash") == 0) {
 					const auto &capIndex = attr.first;
+					const auto &capValue = capNameValue.second;
+					if (capValue.length() >= sizeof(cfg.zrtphash)) {
+						lError() << "zrtp-hash attribute too long (" << capValue.length()
+						         << " characters), ignoring it";
+						continue;
+					}
 					cfgAcaps.push_back(capIndex);
 					cfg.acapIndexes.push_back(cfgAcaps);
 
 					cfg.haveZrtpHash = true;
-					const auto &capValue = capNameValue.second;
-					strncpy((char *)cfg.zrtphash, capValue.c_str(), capValue.size());
+					strncpy((char *)cfg.zrtphash, capValue.c_str(), sizeof(cfg.zrtphash) - 1);
+					cfg.zrtphash[sizeof(cfg.zrtphash) - 1] = '\0';
 
 					cfgList.push_back(cfg);
 					cfg = baseCfg;
@@ -1515,8 +1524,13 @@ void SalStreamDescription::sdpParseMediaIceParameters(const belle_sdp_media_desc
 			char foundation[SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_LEN] = {0};
 			char type[SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_LEN] = {0};
 			char proto[4] = {0};
-			int nb = sscanf(value, "%s %u %3s %u %s %d typ %s raddr %s rport %d", foundation, &candidate.componentID,
-			                proto, &candidate.priority, addr, &candidate.port, type, raddr, &candidate.rport);
+			int nb = sscanf(value,
+			                SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_FMT " %u %3s %u " SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_FMT
+			                                                       " %d typ " SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_FMT
+			                                                       " raddr " SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_FMT
+			                                                       " rport %d",
+			                foundation, &candidate.componentID, proto, &candidate.priority, addr, &candidate.port, type,
+			                raddr, &candidate.rport);
 			candidate.addr = addr;
 			candidate.raddr = raddr;
 			candidate.foundation = foundation;
@@ -1532,7 +1546,8 @@ void SalStreamDescription::sdpParseMediaIceParameters(const belle_sdp_media_desc
 			int offset;
 			const char *ptr = value;
 			const char *endptr = value + strlen(ptr);
-			while (3 == sscanf(ptr, "%u %s %u%n", &componentID, addr, &candidate.port, &offset)) {
+			while (3 == sscanf(ptr, "%u " SAL_MEDIA_DESCRIPTION_MAX_ICE_ADDR_FMT " %u%n", &componentID, addr,
+			                   &candidate.port, &offset)) {
 				candidate.addr = addr;
 				if (componentID > 0) {
 					SalIceRemoteCandidate remote_candidate;
@@ -1785,6 +1800,7 @@ void SalStreamDescription::setZrtpHash(const uint8_t enable, uint8_t *zrtphash) 
 	}
 	cfgs[getChosenConfigurationIndex()].haveZrtpHash = enable;
 }
+
 void SalStreamDescription::setDtls(const SalDtlsRole role, const std::string &fingerprint) {
 	cfgs[getChosenConfigurationIndex()].dtls_role = role;
 	cfgs[getChosenConfigurationIndex()].dtls_fingerprint = fingerprint;
@@ -1892,4 +1908,5 @@ bool SalStreamDescription::hasIceParams() const {
 	// Return true if ice pwd and ufrag as well as candidates are defined
 	return (!ice_ufrag.empty() && !ice_pwd.empty() && hasIceCandidates());
 }
+
 LINPHONE_END_NAMESPACE

@@ -888,6 +888,10 @@ int ms_srtp_process_on_receive(RtpTransportModifier *t, mblk_t *m) {
 			                                                    includes the outer encryption auth tag and OHB */
 			payload_size =
 			    slen - (RTP_FIXED_HEADER_SIZE + 4 * cc + extsize); /* slen is the size of header(with ext) + payload */
+			if (payload_size < 0) {
+				ms_warning("srtp_unprotect inner decryption failed (unable to get payload) for stream ctx [%p]", ctx);
+				return -1;
+			}
 			/* create a synthetic packet, it holds:
 			 * RTP header + size of CSRC if any - No extensions
 			 * payload (includes inner SRTP auth tag) */

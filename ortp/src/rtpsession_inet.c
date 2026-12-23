@@ -1776,9 +1776,11 @@ static void compute_rtcp_xr_statistics(RtpSession *session, const mblk_t *block,
 	switch (rtcp_XR_get_block_type(block)) {
 		case RTCP_XR_RCVR_RTT:
 			ntp_timestamp = rtcp_XR_rcvr_rtt_get_ntp_timestamp(block);
-			stats->last_rcvr_rtt_ts = (ntp_timestamp >> 16) & 0xffffffff;
-			stats->last_rcvr_rtt_time.tv_sec = now->tv_sec;
-			stats->last_rcvr_rtt_time.tv_usec = now->tv_usec;
+			if (ntp_timestamp != 0) {
+				stats->last_rcvr_rtt_ts = (ntp_timestamp >> 16) & 0xffffffff;
+				stats->last_rcvr_rtt_time.tv_sec = now->tv_sec;
+				stats->last_rcvr_rtt_time.tv_usec = now->tv_usec;
+			}
 			break;
 		case RTCP_XR_DLRR:
 			compute_rtt(session, now, rtcp_XR_dlrr_get_lrr(block), rtcp_XR_dlrr_get_dlrr(block));
@@ -1789,6 +1791,7 @@ static void compute_rtcp_xr_statistics(RtpSession *session, const mblk_t *block,
 }
 
 static void handle_rtcp_rtpfb_packet(RtpSession *session, const mblk_t *block) {
+	if (!rtcp_is_RTPFB_valid(block, NULL)) return;
 	switch (rtcp_RTPFB_get_type(block)) {
 		case RTCP_RTPFB_TMMBR:
 			if (session->rtcp.tmmbr_info.received) freemsg(session->rtcp.tmmbr_info.received);
@@ -1797,12 +1800,14 @@ static void handle_rtcp_rtpfb_packet(RtpSession *session, const mblk_t *block) {
 			break;
 		case RTCP_RTPFB_TMMBN:
 			if (session->rtcp.tmmbr_info.sent) {
-				rtcp_fb_tmmbr_fci_t *tmmbn_fci = rtcp_RTPFB_tmmbr_get_fci(block);
 				rtcp_fb_tmmbr_fci_t *tmmbr_fci = rtcp_RTPFB_tmmbr_get_fci(session->rtcp.tmmbr_info.sent);
-				if ((ntohl(tmmbn_fci->ssrc) == rtp_session_get_send_ssrc(session)) &&
-				    (tmmbn_fci->value == tmmbr_fci->value)) {
-					freemsg(session->rtcp.tmmbr_info.sent);
-					session->rtcp.tmmbr_info.sent = NULL;
+				if (tmmbr_fci) {
+					rtcp_fb_tmmbr_fci_t *tmmbn_fci = rtcp_RTPFB_tmmbr_get_fci(block); // RFC 5104: FCI can be empty
+					if (tmmbn_fci && (ntohl(tmmbn_fci->ssrc) == rtp_session_get_send_ssrc(session)) &&
+					    (tmmbn_fci->value == tmmbr_fci->value)) {
+						freemsg(session->rtcp.tmmbr_info.sent);
+						session->rtcp.tmmbr_info.sent = NULL;
+					}
 				}
 			}
 			break;
@@ -1918,7 +1923,8 @@ static int process_rtcp_packet(RtpSession *session, mblk_t *block, struct sockad
 }
 
 static void reply_to_collaborative_rtcp_xr_packet(RtpSession *session, mblk_t *block) {
-	if (rtcp_is_XR(block) && (rtcp_XR_get_block_type(block) == RTCP_XR_RCVR_RTT)) {
+	if (rtcp_is_XR(block) && (rtcp_XR_get_block_type(block) == RTCP_XR_RCVR_RTT) &&
+	    (rtcp_XR_rcvr_rtt_get_ntp_timestamp(block) != 0)) {
 		session->rtcp.rtcp_xr_dlrr_to_send = TRUE;
 	}
 }

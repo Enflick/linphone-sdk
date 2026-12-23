@@ -115,6 +115,7 @@ void mediastreamer2_tester_init(void (*ftester_printf)(int level, const char *fm
 #endif
 #endif
 	bc_tester_add_suite(&framework_test_suite);
+	bc_tester_add_suite(&ice_test_suite);
 	bc_tester_add_suite(&player_test_suite);
 	bc_tester_add_suite(&recorder_test_suite);
 #if MS_HAS_ARM_NEON
