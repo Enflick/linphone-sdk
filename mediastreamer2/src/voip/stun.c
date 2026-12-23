@@ -334,50 +334,67 @@ static void stun_message_decoder_init(StunMessageDecoder *decoder, const uint8_t
 	decoder->error = FALSE;
 }
 
+/* Check that there are enough bytes left before reading them. Once an error is set, nothing more is decoded. */
+static bool_t ensure_enough_data_for_decoding(StunMessageDecoder *decoder, size_t len) {
+	if (decoder->error) return FALSE;
+	if (decoder->remaining < (ssize_t)len) {
+		ms_warning("Not enough data to decode the STUN message");
+		decoder->error = TRUE;
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static uint8_t decode8(StunMessageDecoder *decoder) {
-	uint8_t value = *((uint8_t *)decoder->ptr);
+	uint8_t value;
+	if (!ensure_enough_data_for_decoding(decoder, sizeof(uint8_t))) return 0;
+	value = *((uint8_t *)decoder->ptr);
 	decoder->ptr += sizeof(uint8_t);
 	decoder->remaining -= sizeof(uint8_t);
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return value;
 }
 
 static uint16_t decode16(StunMessageDecoder *decoder) {
-	uint16_t value = ntohs(*((uint16_t *)decoder->ptr));
+	uint16_t value;
+	if (!ensure_enough_data_for_decoding(decoder, sizeof(uint16_t))) return 0;
+	value = ntohs(*((uint16_t *)decoder->ptr));
 	decoder->ptr += sizeof(uint16_t);
 	decoder->remaining -= sizeof(uint16_t);
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return value;
 }
 
 static uint32_t decode32(StunMessageDecoder *decoder) {
-	uint32_t value = ntohl(*((uint32_t *)decoder->ptr));
+	uint32_t value;
+	if (!ensure_enough_data_for_decoding(decoder, sizeof(uint32_t))) return 0;
+	value = ntohl(*((uint32_t *)decoder->ptr));
 	decoder->ptr += sizeof(uint32_t);
 	decoder->remaining -= sizeof(uint32_t);
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return value;
 }
 
 BCTBX_DISABLE_UBSAN static uint64_t decode64(StunMessageDecoder *decoder) {
-	uint64_t value = ntohq(*((uint64_t *)decoder->ptr));
+	uint64_t value;
+	if (!ensure_enough_data_for_decoding(decoder, sizeof(uint64_t))) return 0;
+	value = ntohq(*((uint64_t *)decoder->ptr));
 	decoder->ptr += sizeof(uint64_t);
 	decoder->remaining -= sizeof(uint64_t);
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return value;
 }
 
+/* Returns NULL if there are less than len bytes left. */
 static const void *decode(StunMessageDecoder *decoder, size_t len) {
-	const void *value = decoder->ptr;
+	const void *value;
+	if (!ensure_enough_data_for_decoding(decoder, len)) return NULL;
+	value = decoder->ptr;
 	decoder->ptr += len;
 	decoder->remaining -= (ssize_t)len;
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return value;
 }
 
 static void decode_message_header(StunMessageDecoder *decoder, MSStunMessage *msg) {
 	uint16_t type = decode16(decoder);
 	uint32_t magic_cookie;
-	UInt96 *tr_id;
+	const UInt96 *tr_id;
 
 	msg->type = type & 0x0110;
 	msg->method = type & 0x3EEF;
@@ -388,7 +405,8 @@ static void decode_message_header(StunMessageDecoder *decoder, MSStunMessage *ms
 		decoder->error = TRUE;
 		return;
 	}
-	tr_id = (UInt96 *)decode(decoder, sizeof(UInt96));
+	tr_id = (const UInt96 *)decode(decoder, sizeof(UInt96));
+	if (tr_id == NULL) return;
 	ms_stun_message_set_tr_id(msg, *tr_id);
 }
 
@@ -409,9 +427,17 @@ static MSStunAddress decode_addr(StunMessageDecoder *decoder, uint16_t length) {
 
 	decode8(decoder);
 	stun_addr.family = decode8(decoder);
+	if (stun_addr.family != ((length == 20) ? MS_STUN_ADDR_FAMILY_IPV6 : MS_STUN_ADDR_FAMILY_IPV4)) {
+		ms_warning("STUN address attribute with an address family that does not match its length");
+		decoder->error = TRUE;
+		memset(&stun_addr, 0, sizeof(stun_addr));
+		goto error;
+	}
 	if (stun_addr.family == MS_STUN_ADDR_FAMILY_IPV6) {
+		const void *addr;
 		stun_addr.ip.v6.port = decode16(decoder);
-		memcpy(&stun_addr.ip.v6.addr, decode(decoder, sizeof(UInt128)), sizeof(UInt128));
+		addr = decode(decoder, sizeof(UInt128));
+		if (addr != NULL) memcpy(&stun_addr.ip.v6.addr, addr, sizeof(UInt128));
 	} else {
 		stun_addr.ip.v4.port = decode16(decoder);
 		stun_addr.ip.v4.addr = decode32(decoder);
@@ -437,6 +463,7 @@ static uint32_t decode_change_request(StunMessageDecoder *decoder, uint16_t leng
 }
 
 static char *decode_string(StunMessageDecoder *decoder, uint16_t length, uint16_t max_length) {
+	const void *value;
 	char *str;
 
 	if (length > max_length) {
@@ -444,12 +471,11 @@ static char *decode_string(StunMessageDecoder *decoder, uint16_t length, uint16_
 		decoder->error = TRUE;
 		return NULL;
 	}
+	value = decode(decoder, length);
+	if (value == NULL) return NULL;
 	str = ms_malloc(length + 1);
-	memcpy(str, decoder->ptr, length);
+	memcpy(str, value, length);
 	str[length] = '\0';
-	decoder->ptr += length;
-	decoder->remaining -= length;
-	if (decoder->remaining < 0) decoder->error = TRUE;
 	return str;
 }
 
@@ -471,24 +497,29 @@ static uint16_t decode_error_code(StunMessageDecoder *decoder, uint16_t length, 
 	code = decode8(decoder);
 	number = clazz * 100 + code;
 	if (reason_length > 0) {
+		const void *value = decode(decoder, reason_length);
+		if (value == NULL) return 0;
 		*reason = ms_malloc(reason_length + 1);
-		memcpy(*reason, decode(decoder, reason_length), reason_length);
+		memcpy(*reason, value, reason_length);
 		(*reason)[reason_length] = '\0';
 	}
 	return number;
 }
 
 static char *decode_message_integrity(StunMessageDecoder *decoder, uint16_t length) {
+	const void *value;
 	char *hmac;
 
-	if (length != 20) {
+	if (length != MS_STUN_MESSAGE_INTEGRITY_LENGTH) {
 		ms_warning("STUN message integrity attribute with wrong length");
 		decoder->error = TRUE;
 		return NULL;
 	}
-	hmac = ms_malloc(21);
-	memcpy(hmac, decode(decoder, 20), 20);
-	hmac[20] = '\0';
+	value = decode(decoder, MS_STUN_MESSAGE_INTEGRITY_LENGTH);
+	if (value == NULL) return NULL;
+	hmac = ms_malloc(MS_STUN_MESSAGE_INTEGRITY_LENGTH + 1);
+	memcpy(hmac, value, MS_STUN_MESSAGE_INTEGRITY_LENGTH);
+	hmac[MS_STUN_MESSAGE_INTEGRITY_LENGTH] = '\0';
 	return hmac;
 }
 
@@ -529,8 +560,11 @@ static uint32_t decode_lifetime(StunMessageDecoder *decoder, uint16_t length) {
 }
 
 static uint8_t *decode_data(StunMessageDecoder *decoder, uint16_t length) {
-	uint8_t *data = ms_malloc(length);
-	memcpy(data, decode(decoder, length), length);
+	const void *value = decode(decoder, length);
+	uint8_t *data;
+	if (value == NULL) return NULL;
+	data = ms_malloc(length);
+	memcpy(data, value, length);
 	return data;
 }
 
@@ -765,9 +799,11 @@ MSStunMessage *ms_stun_message_create_from_buffer_parsing(const uint8_t *buf, ss
 				}
 				break;
 			case MS_STUN_ATTR_MESSAGE_INTEGRITY:
+				if (msg->message_integrity != NULL) ms_free(msg->message_integrity);
 				msg->message_integrity = decode_message_integrity(&decoder, length);
+				if (msg->message_integrity == NULL) goto error;
 				msg->has_message_integrity = TRUE;
-				if (strcmp(ms_stun_message_get_message_integrity(msg), "hmac-not-implemented") == 0)
+				if (memcmp(msg->message_integrity, "hmac-not-implemented", MS_STUN_MESSAGE_INTEGRITY_LENGTH) == 0)
 					msg->has_dummy_message_integrity = TRUE;
 				break;
 			case MS_STUN_ATTR_ERROR_CODE: {
@@ -849,7 +885,7 @@ MSStunMessage *ms_stun_message_create_from_buffer_parsing(const uint8_t *buf, ss
 
 error:
 	if (msg != NULL) {
-		ms_free(msg);
+		ms_stun_message_destroy(msg);
 	}
 	return NULL;
 }

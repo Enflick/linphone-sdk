@@ -141,6 +141,7 @@ set(SOURCE_FILES_C
 	mediastreamer2_audio_stream_tester.c
 	mediastreamer2_basic_audio_tester.c
 	mediastreamer2_framework_tester.c
+	mediastreamer2_ice_tester.c
 	mediastreamer2_noise_suppression_tester.c
 	mediastreamer2_player_tester.c
 	mediastreamer2_recorder_tester.c
