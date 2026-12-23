@@ -252,6 +252,15 @@ static void ice_unknown_candidate_type(void) {
 	ice_context_uninit(&ctx);
 }
 
+static void ice_remote_credentials_removed(void) {
+	IceContext ctx;
+
+	ice_context_init(&ctx);
+	BC_ASSERT_FALSE(ice_session_remote_credentials_changed(ctx.session, "remotefrag", "remotepassword0123456789"));
+	BC_ASSERT_TRUE(ice_session_remote_credentials_changed(ctx.session, NULL, NULL));
+	ice_context_uninit(&ctx);
+}
+
 static int ice_tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -266,6 +275,7 @@ static test_t tests[] = {
     TEST_NO_TAG("STUN message parsing", stun_message_parsing),
     TEST_NO_TAG("ICE binding request credentials", ice_binding_request_credentials),
     TEST_NO_TAG("ICE candidate with an unknown type", ice_unknown_candidate_type),
+    TEST_NO_TAG("ICE remote credentials removed from the session", ice_remote_credentials_removed),
 };
 
 test_suite_t ice_test_suite = {

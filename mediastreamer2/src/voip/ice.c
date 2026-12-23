@@ -815,6 +815,7 @@ void ice_session_set_local_credentials(IceSession *session, const char *ufrag, c
 
 bool_t ice_session_remote_credentials_changed(IceSession *session, const char *ufrag, const char *pwd) {
 	if ((session->remote_ufrag == NULL) || (session->remote_pwd == NULL)) return TRUE;
+	if ((ufrag == NULL) || (pwd == NULL)) return TRUE;
 	if (strlen(ufrag) != strlen(session->remote_ufrag) || (strcmp(ufrag, session->remote_ufrag) != 0)) return TRUE;
 	if (strlen(pwd) != strlen(session->remote_pwd) || (strcmp(pwd, session->remote_pwd) != 0)) return TRUE;
 	return FALSE;
