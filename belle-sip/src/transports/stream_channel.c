@@ -261,6 +261,7 @@ static int stream_channel_process_data(belle_sip_stream_channel_t *obj, unsigned
 		}
 		belle_sip_source_set_events((belle_sip_source_t *)obj, BELLE_SIP_EVENT_READ | BELLE_SIP_EVENT_ERROR);
 		belle_sip_source_set_timeout_int64((belle_sip_source_t *)obj, -1);
+		belle_sip_channel_set_peer_verified(base, FALSE);
 		belle_sip_channel_set_ready(base, (struct sockaddr *)&ss, addrlen);
 		return BELLE_SIP_CONTINUE;
 	} else if (state == BELLE_SIP_CHANNEL_READY || state == BELLE_SIP_CHANNEL_RES_IN_PROGRESS) {

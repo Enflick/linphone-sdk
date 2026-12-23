@@ -77,6 +77,32 @@ BELLESIP_EXPORT int belle_sip_resolver_results_get_ttl(const belle_sip_resolver_
 BELLESIP_EXPORT const char *belle_sip_resolver_results_get_name(const belle_sip_resolver_results_t *obj);
 
 /**
+ * Fork-internal, used only by liblinphone.
+ * @return TRUE if the addresses are the last good ones that the stack remembers for this host, given because DNS failed
+ * or took too long. The IPv6 addresses that DNS has given in the meantime, if any, come after them. FALSE for an answer
+ * from DNS.
+ **/
+BELLESIP_EXPORT int belle_sip_resolver_results_is_remembered(const belle_sip_resolver_results_t *obj);
+
+/**
+ * Fork-internal, used only by liblinphone and by the SIP channels.
+ * Remember the IPv4 addresses of an answer as the last good ones of its host. The resolver doesn't know what an address
+ * is for, so the one who asked for it confirms it. Must be called from the thread that runs the stack's main loop.
+ * If the answer comes from SRV records, they are remembered with their ports, only for the lookups with the same
+ * service and transport. It does nothing when the fallback is off, when the answer comes from the SRV records of the
+ * "sip" service (the certificate is checked against the name of the SRV target, which isn't remembered), or when the
+ * answer is itself a remembered one, unless a new TLS handshake with one of its IPv4 addresses has just validated it.
+ * @param stack the belle_sip_stack_t
+ * @param results the answer to remember.
+ * @param connected the address of the answer that is in use, remembered first. May be NULL.
+ * @param by_tls_handshake TRUE if a TLS handshake with this host, certificate check included, has just succeeded.
+ **/
+BELLESIP_EXPORT void belle_sip_stack_dns_last_good_confirm(belle_sip_stack_t *stack,
+                                                           const belle_sip_resolver_results_t *results,
+                                                           const struct addrinfo *connected,
+                                                           int by_tls_handshake);
+
+/**
  * Asynchronously performs DNS SRV followed A/AAAA query. Automatically fallbacks to A/AAAA if SRV isn't found.
  * @param stack the belle_sip_stack_t, used to schedule asynchronous execution.
  * @param service the queried service ("sip", "stun", "turn"...)

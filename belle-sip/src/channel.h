@@ -143,6 +143,9 @@ struct belle_sip_channel {
 	unsigned char no_srv; /* Set to 1 if SRV must be skipped */
 	unsigned char ping_pong_enabled;
 	unsigned char pong_support_confirmed;
+	unsigned char
+	    peer_verified; /* Set once the address in use has worked: TLS certificate check passed, TCP connection
+	                      established, or SIP response received over UDP. Cleared when the channel leaves it */
 };
 
 #define BELLE_SIP_CHANNEL(obj) BELLE_SIP_CAST(obj, belle_sip_channel_t)
@@ -171,6 +174,8 @@ int belle_sip_channel_send(belle_sip_channel_t *obj, const void *buf, size_t buf
 int belle_sip_channel_recv(belle_sip_channel_t *obj, void *buf, size_t buflen);
 /*only used by channels implementation*/
 void belle_sip_channel_set_ready(belle_sip_channel_t *obj, const struct sockaddr *addr, socklen_t slen);
+/* The address in use has worked: it can be remembered for the lookups that fail later. */
+void belle_sip_channel_set_peer_verified(belle_sip_channel_t *obj, int by_tls_handshake);
 void belle_sip_channel_init(belle_sip_channel_t *obj,
                             belle_sip_stack_t *stack,
                             const char *bindip,

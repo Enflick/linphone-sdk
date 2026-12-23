@@ -655,6 +655,7 @@ void liblinphone_tester_add_suites(void) {
 	bc_tester_add_suite(&http_client_test_suite);
 	bc_tester_add_suite(&turn_server_test_suite);
 	bc_tester_add_suite(&dtmf_test_suite);
+	bc_tester_add_suite(&dns_last_good_test_suite);
 }
 
 void liblinphone_tester_init(void (*ftester_printf)(int level, const char *fmt, va_list args)) {

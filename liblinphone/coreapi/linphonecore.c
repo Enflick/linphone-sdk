@@ -1539,6 +1539,20 @@ void linphone_core_serialize_logs(void) {
 	liblinphone_serialize_logs = TRUE;
 }
 
+/* When a lookup fails or takes too long, use the last good addresses of the host. They survive a restart in a file. */
+static void dns_last_good_config_read(LinphoneCore *lc) {
+	bool enabled = !!linphone_config_get_int(lc->config, "net", "dns_last_good_fallback", 0);
+	string file;
+	if (enabled) {
+		const char *data_dir =
+		    linphone_factory_get_data_dir(linphone_factory_get(), getPlatformHelpers(lc)->getPathContext());
+		if (data_dir) file = string(data_dir) + "/dns-last-good.txt";
+	}
+	lc->sal->setDnsLastGoodFallback(enabled, file,
+	                                linphone_config_get_int(lc->config, "net", "dns_last_good_max_age", 86400),
+	                                linphone_config_get_int(lc->config, "net", "dns_last_good_wait_ms", 3000));
+}
+
 static void net_config_read(LinphoneCore *lc) {
 	int tmp;
 	const char *tmpstr;
@@ -1594,6 +1608,7 @@ static void net_config_read(LinphoneCore *lc) {
 	linphone_core_enable_dns_srv(lc, !!tmp);
 	tmp = linphone_config_get_int(lc->config, "net", "dns_search_enabled", 1);
 	linphone_core_enable_dns_search(lc, !!tmp);
+	dns_last_good_config_read(lc);
 
 	// Update existing friend list subscribe state, otherwise change won't be applied until next core creation.
 	bool subscribe_enabled = L_GET_CPP_PTR_FROM_C_OBJECT(lc)->isFriendListSubscriptionEnabled();

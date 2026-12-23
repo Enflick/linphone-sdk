@@ -289,6 +289,9 @@ BELLE_SIP_DECLARE_CUSTOM_VPTR_END
 BELLE_SIP_DECLARE_CUSTOM_VPTR_BEGIN(belle_sip_dual_resolver_context_t, belle_sip_resolver_context_t)
 BELLE_SIP_DECLARE_CUSTOM_VPTR_END
 
+BELLE_SIP_DECLARE_CUSTOM_VPTR_BEGIN(belle_sip_last_good_resolver_context_t, belle_sip_resolver_context_t)
+BELLE_SIP_DECLARE_CUSTOM_VPTR_END
+
 extern int belle_sip_stack_name_addr_forced;
 
 void belle_sip_resolver_context_notify(belle_sip_resolver_context_t *ctx);
@@ -723,6 +726,7 @@ struct belle_sip_stack {
 	bctbx_list_t *user_host_entries; /*list of belle_sip_param_pair_t* storing user provided dns entries name  for
 	                                    hostname, value for ip value*/
 	belle_sip_list_t *dns_servers;   /*used when dns servers are supplied by app layer*/
+	struct belle_sip_dns_last_good *dns_last_good; /* last good addresses of each host. NULL when the fallback is off */
 	/*http proxy stuff to be used by both http and sip provider*/
 	char *http_proxy_host;
 	int http_proxy_port;

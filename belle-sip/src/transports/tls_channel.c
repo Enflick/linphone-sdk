@@ -524,6 +524,7 @@ static int tls_process_handshake(belle_sip_channel_t *obj) {
 	}
 
 	if (err == 0) {
+		belle_sip_channel_set_peer_verified(obj, TRUE);
 		belle_sip_source_set_timeout_int64((belle_sip_source_t *)obj, -1);
 		belle_sip_channel_set_ready(obj, (struct sockaddr *)&channel->ss, channel->socklen);
 	} else if (err == BCTBX_ERROR_NET_WANT_READ || err == BCTBX_ERROR_NET_WANT_WRITE) {

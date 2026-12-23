@@ -408,6 +408,15 @@ public:
 		return !!belle_sip_stack_dns_srv_enabled(mStack);
 	}
 
+	void setDnsLastGoodFallback(bool enabled, const std::string &file, int maxAge, int waitMs) {
+		belle_sip_stack_set_dns_last_good_fallback(mStack, enabled, file.empty() ? nullptr : file.c_str(), maxAge,
+		                                           waitMs);
+	}
+	/* Remember the addresses of this answer as the last good ones of its host. */
+	void confirmDnsLastGood(const belle_sip_resolver_results_t *results) {
+		belle_sip_stack_dns_last_good_confirm(mStack, results, nullptr, FALSE);
+	}
+
 	void setIpv6Preference(bool value) {
 		belle_sip_stack_set_ip_version_preference(mStack, value ? AF_INET6 : AF_INET);
 	}

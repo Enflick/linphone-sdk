@@ -18,6 +18,7 @@
  */
 
 #include "belle_sip_internal.h"
+#include "dns_last_good.h"
 #include "listeningpoint_internal.h"
 
 static int belle_sip_well_known_port = 5060;
@@ -172,6 +173,7 @@ static void belle_sip_stack_destroy(belle_sip_stack_t *stack) {
 	if (stack->http_proxy_passwd) belle_sip_free(stack->http_proxy_passwd);
 	if (stack->http_proxy_username) belle_sip_free(stack->http_proxy_username);
 	belle_sip_list_free_with_data(stack->dns_servers, belle_sip_free);
+	if (stack->dns_last_good) belle_sip_dns_last_good_destroy(stack->dns_last_good);
 #ifdef HAVE_DNS_SERVICE
 	if (stack->dns_service_queue) {
 		dispatch_release(stack->dns_service_queue);
@@ -419,6 +421,16 @@ void belle_sip_stack_set_dns_servers(belle_sip_stack_t *stack, const belle_sip_l
 		belle_sip_list_free_with_data(stack->dns_servers, belle_sip_free);
 	}
 	stack->dns_servers = newservers;
+}
+
+void belle_sip_stack_set_dns_last_good_fallback(
+    belle_sip_stack_t *stack, int enabled, const char *file, int max_age_s, int wait_ms) {
+	if (enabled) {
+		stack->dns_last_good = belle_sip_dns_last_good_configure(stack->dns_last_good, file, max_age_s, wait_ms);
+	} else if (stack->dns_last_good) {
+		belle_sip_dns_last_good_destroy(stack->dns_last_good);
+		stack->dns_last_good = NULL;
+	}
 }
 
 const char *belle_sip_version_to_string(void) {

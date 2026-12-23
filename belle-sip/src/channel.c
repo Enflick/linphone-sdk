@@ -423,7 +423,14 @@ static void belle_sip_channel_message_ready(belle_sip_channel_t *obj) {
 	belle_sip_message_t *msg = obj->input_stream.msg;
 	belle_sip_body_handler_t *bh = belle_sip_message_get_body_handler(msg);
 	if (bh) belle_sip_body_handler_end_transfer(bh);
-	if (belle_sip_message_is_response(msg)) belle_sip_channel_learn_public_ip_port(obj, BELLE_SIP_RESPONSE(msg));
+	if (belle_sip_message_is_response(msg)) {
+		belle_sip_channel_learn_public_ip_port(obj, BELLE_SIP_RESPONSE(msg));
+		/* Over UDP, only a response tells that the address works. A TCP connection has told it already. Over TLS, only
+		 * tls_process_handshake() may tell it: a channel can be READY without the application's check of the
+		 * certificate, if a new resolution has ended during the handshake. */
+		if (strcasecmp(belle_sip_channel_get_transport_name(obj), "TLS") != 0)
+			belle_sip_channel_set_peer_verified(obj, FALSE);
+	}
 	uncompress_body_if_required(msg);
 	belle_sip_message_set_channel_bank_identifier(msg, obj->bank_identifier);
 	obj->incoming_messages = belle_sip_list_append(obj->incoming_messages, belle_sip_object_ref(msg));
@@ -1037,6 +1044,7 @@ int belle_sip_channel_recv(belle_sip_channel_t *obj, void *buf, size_t buflen) {
 void belle_sip_channel_close(belle_sip_channel_t *obj) {
 	if (BELLE_SIP_OBJECT_VPTR(obj, belle_sip_channel_t)->close)
 		BELLE_SIP_OBJECT_VPTR(obj, belle_sip_channel_t)->close(obj); /*udp channel doesn't have close function*/
+	obj->peer_verified = FALSE;
 	belle_sip_main_loop_remove_source(obj->stack->ml, (belle_sip_source_t *)obj);
 }
 
@@ -1616,6 +1624,24 @@ static const struct addrinfo *addrinfo_is_first(const struct addrinfo *ai, const
 	return NULL;
 }
 
+void belle_sip_channel_set_peer_verified(belle_sip_channel_t *obj, int by_tls_handshake) {
+	if (obj->peer_verified) return;
+	obj->peer_verified = TRUE;
+	if (obj->lp == NULL) return; /* not a SIP channel */
+	belle_sip_stack_dns_last_good_confirm(obj->stack, obj->resolver_results, obj->current_peer, by_tls_handshake);
+}
+
+/* Must be called while current_peer still points to the address in use, before it is updated from the new results. */
+static void channel_confirm_fresh_addresses(belle_sip_channel_t *obj) {
+	const struct addrinfo *peer;
+
+	/* Anyone can answer a DNS query, for example a Wi-Fi login page. A new answer is good only if it has the address in
+	 * use, and this address has worked. Otherwise the answer is confirmed once the channel is connected with it. */
+	if (obj->lp == NULL || !obj->peer_verified || !obj->current_peer) return;
+	peer = addrinfo_in_list(obj->current_peer, obj->peer_list);
+	if (peer) belle_sip_stack_dns_last_good_confirm(obj->stack, obj->resolver_results, peer, FALSE);
+}
+
 static void channel_res_done(void *data, belle_sip_resolver_results_t *results) {
 	belle_sip_channel_t *obj = (belle_sip_channel_t *)data;
 	const struct addrinfo *ai_list = NULL;
@@ -1637,6 +1663,7 @@ static void channel_res_done(void *data, belle_sip_resolver_results_t *results) 
 
 	if (ai_list) {
 		int ttl = belle_sip_resolver_results_get_ttl(results);
+		channel_confirm_fresh_addresses(obj);
 		/* setup now our current_peer. It can be initialized for the first time, kept as before, or changed*/
 		if (!obj->current_peer) {
 			/*first time we connect*/
@@ -1779,6 +1806,10 @@ void belle_sip_channel_force_close(belle_sip_channel_t *obj) {
 
 void belle_sip_channel_check_dns_reusability(belle_sip_channel_t *obj) {
 	if (obj->dns_ttl_timedout) {
+		/* A remembered answer is short-lived, and trying its addresses one after the other can take longer. A new
+		 * resolution would set this channel READY without a connection, and skip the addresses not tried yet. */
+		if (obj->state != BELLE_SIP_CHANNEL_READY && belle_sip_resolver_results_is_remembered(obj->resolver_results))
+			return;
 		obj->dns_ttl_timedout = FALSE;
 		belle_sip_channel_resolve(obj);
 	}
