@@ -7228,6 +7228,74 @@ end:
 }
 
 /*
+ * With delayed ICE, the reINVITE of a reconnected call waits for the application to call
+ * linphone_core_mark_delay_ice_as_completed(). Here the application only does it after the call ended, for the call
+ * itself (it must not be updated anymore), then for another core once the call and its core are destroyed.
+ */
+static void delayed_ice_completed_after_call_ended(void) {
+	LinphoneCoreManager *marie = direct_udp_core_manager_new();
+	LinphoneCoreManager *pauline = direct_udp_core_manager_new();
+	LinphoneAddress *pauline_addr = direct_udp_core_manager_address(pauline);
+	LinphoneNatPolicy *nat_policy = linphone_core_create_nat_policy(marie->lc);
+	LinphoneCall *marie_call;
+
+	linphone_nat_policy_enable_delay_ice_for_external_callback(nat_policy, TRUE);
+	linphone_core_set_nat_policy(marie->lc, nat_policy);
+	linphone_nat_policy_unref(nat_policy);
+
+	marie_call = linphone_core_invite_address(marie->lc, pauline_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_call)) goto end;
+	linphone_call_ref(marie_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 1)))
+		goto end;
+	linphone_call_accept(linphone_core_get_current_call(pauline->lc));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 1));
+
+	/* The call is still up: the reINVITE goes out once the application is done. */
+	linphone_call_reconnect(marie_call);
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, 0, int, "%d");
+	linphone_core_mark_delay_ice_as_completed(marie->lc);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallUpdating, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 2));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 2));
+
+	/* The call ended, but the application still holds it. */
+	linphone_call_reconnect(marie_call);
+	linphone_call_terminate(marie_call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallReleased, 1));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallReleased, 1));
+	linphone_core_mark_delay_ice_as_completed(marie->lc);
+	BC_ASSERT_EQUAL(marie->stat.number_of_LinphoneCallUpdating, 1, int, "%d");
+	linphone_call_unref(marie_call);
+
+	/* The call and its core are destroyed. */
+	marie_call = linphone_core_invite_address(marie->lc, pauline_addr);
+	if (!BC_ASSERT_PTR_NOT_NULL(marie_call)) goto end;
+	linphone_call_ref(marie_call);
+	if (!BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallIncomingReceived, 2)))
+		goto end;
+	linphone_call_accept(linphone_core_get_current_call(pauline->lc));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallStreamsRunning, 3));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallStreamsRunning, 3));
+	linphone_call_reconnect(marie_call);
+	linphone_call_terminate(marie_call);
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &marie->stat.number_of_LinphoneCallReleased, 2));
+	BC_ASSERT_TRUE(wait_for(marie->lc, pauline->lc, &pauline->stat.number_of_LinphoneCallReleased, 2));
+	linphone_call_unref(marie_call);
+	marie_call = NULL;
+	linphone_core_manager_destroy(marie);
+	marie = NULL;
+	linphone_core_mark_delay_ice_as_completed(pauline->lc);
+
+end:
+	if (marie_call) linphone_call_unref(marie_call);
+	linphone_address_unref(pauline_addr);
+	if (marie) linphone_core_manager_destroy(marie);
+	linphone_core_manager_destroy(pauline);
+}
+
+/*
  * Builds a response to the given INVITE, with a Contact and the given To-tag (unless the To already has one, as in a
  * re-INVITE), and an SDP body if not NULL.
  */
@@ -9893,6 +9961,7 @@ static test_t call2_tests[] = {
                 stale_200ok_for_first_invite_after_reinvite_and_hangup),
     TEST_NO_TAG("Late 200 OK for INVITE after early dialog deleted by final error",
                 late_200ok_for_invite_after_early_dialog_deleted_by_final_error),
+    TEST_NO_TAG("Delayed ICE completed after the call ended", delayed_ice_completed_after_call_ended),
     TEST_NO_TAG("re-INVITE 200 OK and its retransmissions ACKed after hangup",
                 reinvite_200ok_and_retransmissions_acked_after_hangup),
     TEST_NO_TAG("re-INVITE 200 OK sent late after hangup and its retransmissions ACKed",

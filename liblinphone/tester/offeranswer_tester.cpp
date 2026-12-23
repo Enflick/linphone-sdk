@@ -28,6 +28,7 @@
 #include "linphone/core.h"
 #include "linphone/lpconfig.h"
 #include "linphone/utils/utils.h"
+#include "sal/offeranswer.h"
 #include "sal/sal_media_description.h"
 #include "sal/sal_stream_description.h"
 #include "shared_tester_functions.h"
@@ -1243,8 +1244,100 @@ static void filter_recv_fmtp() {
 	BC_ASSERT_PTR_NULL(filtered_recv_fmtp);
 }
 
+/* Builds a media description from an SDP with a single audio stream, made of the given payload numbers and rtpmaps. */
+static std::shared_ptr<SalMediaDescription> audio_media_description_new(const std::string &numbers,
+                                                                        const std::list<std::string> &rtpmaps) {
+	std::string sdp =
+	    "v=0\r\no=test 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 7078 RTP/AVP ";
+	sdp += numbers + "\r\n";
+	for (const auto &rtpmap : rtpmaps)
+		sdp += "a=rtpmap:" + rtpmap + "\r\n";
+	belle_sdp_session_description_t *desc = belle_sdp_session_description_parse(sdp.c_str());
+	if (!BC_ASSERT_PTR_NOT_NULL(desc)) return nullptr;
+	belle_sip_object_ref(desc);
+	auto md = std::make_shared<SalMediaDescription>(desc);
+	belle_sip_object_unref(desc);
+	return md;
+}
+
+/* Checks the payload types of the first stream, in order. */
+static void check_audio_payloads(const std::shared_ptr<SalMediaDescription> &md, const char *expected) {
+	std::string res;
+	if (!BC_ASSERT_TRUE(md && !md->streams.empty())) return;
+	for (const auto &pt : md->streams[0].getPayloads()) {
+		if (!res.empty()) res += " ";
+		res += std::to_string(payload_type_get_number(pt)) + ":" + pt->mime_type + "/" +
+		       std::to_string(pt->clock_rate) + "/" + std::to_string(pt->channels);
+	}
+	BC_ASSERT_STRING_EQUAL(res.c_str(), expected);
+}
+
+/* Only payload types of the local list are negotiated, whatever the remote lists, when answering and when reading an
+ * answer. */
+static void only_local_payload_types_are_negotiated(void) {
+	LinphoneCoreManager *mgr = linphone_core_manager_new_with_proxies_check("empty_rc", FALSE);
+	OfferAnswerEngine engine(linphone_core_get_ms_factory(mgr->lc));
+	const auto local = [] {
+		return audio_media_description_new("103 101", {"103 opus/48000/2", "101 telephone-event/48000"});
+	};
+
+	/* Codecs that are not in the local list, one the core doesn't know and a video one, offered before opus. */
+	auto remote =
+	    audio_media_description_new("0 9 97 98 99 100 101", {"97 L16/44100/2", "98 unknown/8000", "99 VP8/90000",
+	                                                         "100 opus/48000/2", "101 telephone-event/48000"});
+	auto result = engine.initiateIncoming(local(), remote);
+	check_audio_payloads(result, "100:opus/48000/2 101:telephone-event/48000/1");
+
+	remote =
+	    audio_media_description_new("103 0 99 101", {"103 opus/48000/2", "99 VP8/90000", "101 telephone-event/48000"});
+	result = engine.initiateOutgoing(local(), remote);
+	check_audio_payloads(result, "103:opus/48000/2 101:telephone-event/48000/1");
+
+	/* Nothing in common: the stream is declined. */
+	remote = audio_media_description_new("0 101", {"101 telephone-event/8000"});
+	result = engine.initiateIncoming(local(), remote);
+	if (BC_ASSERT_TRUE(result->streams.size() == 1)) BC_ASSERT_FALSE(result->streams[0].enabled());
+
+	/* No telephone-event in the local list. */
+	remote = audio_media_description_new("103 101", {"103 opus/48000/2", "101 telephone-event/48000"});
+	result = engine.initiateIncoming(audio_media_description_new("103", {"103 opus/48000/2"}), remote);
+	check_audio_payloads(result, "103:opus/48000/2");
+
+	linphone_core_manager_destroy(mgr);
+}
+
+/* Remotes that don't announce exactly the local opus or telephone-event payload types are still interoperable. */
+static void opus_and_telephone_event_variants_are_negotiated(void) {
+	LinphoneCoreManager *mgr = linphone_core_manager_new_with_proxies_check("empty_rc", FALSE);
+	OfferAnswerEngine engine(linphone_core_get_ms_factory(mgr->lc));
+	const auto local = [] {
+		return audio_media_description_new("103 101", {"103 opus/48000/2", "101 telephone-event/48000"});
+	};
+
+	/* telephone-event with the clock rate of narrow band codecs, alone or with the one of opus. */
+	auto remote = audio_media_description_new("103 101", {"103 opus/48000/2", "101 telephone-event/8000"});
+	auto result = engine.initiateIncoming(local(), remote);
+	check_audio_payloads(result, "103:opus/48000/2 101:telephone-event/8000/1");
+	result = engine.initiateOutgoing(local(), remote);
+	check_audio_payloads(result, "103:opus/48000/2 101:telephone-event/8000/1");
+
+	remote = audio_media_description_new("103 101 102",
+	                                     {"103 opus/48000/2", "101 telephone-event/48000", "102 telephone-event/8000"});
+	result = engine.initiateIncoming(local(), remote);
+	check_audio_payloads(result, "103:opus/48000/2 101:telephone-event/48000/1 102:telephone-event/8000/1");
+
+	/* opus without its two channels. */
+	remote = audio_media_description_new("103 101", {"103 opus/48000", "101 telephone-event/48000"});
+	result = engine.initiateIncoming(local(), remote);
+	check_audio_payloads(result, "103:opus/48000/1 101:telephone-event/48000/1");
+
+	linphone_core_manager_destroy(mgr);
+}
+
 static test_t offeranswer_tests[] = {
     TEST_NO_TAG("Start with no config", start_with_no_config),
+    TEST_NO_TAG("Only local payload types are negotiated", only_local_payload_types_are_negotiated),
+    TEST_NO_TAG("Opus and telephone-event variants are negotiated", opus_and_telephone_event_variants_are_negotiated),
     TEST_NO_TAG("Call failed because of codecs", call_failed_because_of_codecs),
     TEST_NO_TAG("Simple call with different codec mappings and config-supplied sdp address",
                 simple_call_with_different_codec_mappings_and_config_supplied_sdp_addresses),
