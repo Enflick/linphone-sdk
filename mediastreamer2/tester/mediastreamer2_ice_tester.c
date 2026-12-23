@@ -18,12 +18,18 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Tests of the STUN message parser fed with messages written by the test itself. */
+/* Tests of the STUN message parser and of the ICE check list, fed with messages written by the test itself. */
 
+#include "mediastreamer2/ice.h"
 #include "mediastreamer2/stun.h"
 #include "mediastreamer2_tester.h"
 #include "mediastreamer2_tester_private.h"
 #include "ortp/ortp.h"
+
+#define PEER_IP "127.0.0.1"
+#define PEER_PORT 40000
+#define LOCAL_UFRAG "localfrag"
+#define LOCAL_PWD "localpassword0123456789"
 
 typedef struct {
 	uint8_t data[256];
@@ -119,6 +125,122 @@ static void stun_message_parsing(void) {
 	BC_ASSERT_FALSE(stun_buffer_is_parsed(&b));
 }
 
+typedef struct {
+	IceSession *session;
+	IceCheckList *cl;
+	RtpSession *rtp_session;
+	struct sockaddr_storage local_addr;
+} IceContext;
+
+static void ice_context_init(IceContext *ctx) {
+	struct addrinfo *ai;
+	int port;
+
+	ctx->rtp_session = rtp_session_new(RTP_SESSION_SENDRECV);
+	rtp_session_set_local_addr(ctx->rtp_session, "127.0.0.1", -1, -1);
+	port = rtp_session_get_local_port(ctx->rtp_session);
+	ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, "127.0.0.1", port);
+	memset(&ctx->local_addr, 0, sizeof(ctx->local_addr));
+	memcpy(&ctx->local_addr, ai->ai_addr, ai->ai_addrlen);
+	bctbx_freeaddrinfo(ai);
+
+	ctx->session = ice_session_new();
+	ctx->cl = ice_check_list_new();
+	ice_check_list_set_rtp_session(ctx->cl, ctx->rtp_session);
+	ice_session_add_check_list(ctx->session, ctx->cl, 0);
+	ice_session_set_local_credentials(ctx->session, LOCAL_UFRAG, LOCAL_PWD);
+	ice_session_set_remote_credentials(ctx->session, "remotefrag", "remotepassword0123456789");
+	ice_add_local_candidate(ctx->cl, "host", AF_INET, "127.0.0.1", port, 1, NULL);
+	ice_add_remote_candidate(ctx->cl, "host", AF_INET, PEER_IP, PEER_PORT, 1, 2130706431u, "1", TRUE);
+	ice_session_compute_candidates_foundations(ctx->session);
+	ice_session_choose_default_candidates(ctx->session);
+	ice_session_start_connectivity_checks(ctx->session);
+}
+
+static void ice_context_uninit(IceContext *ctx) {
+	ice_session_destroy(ctx->session);
+	rtp_session_destroy(ctx->rtp_session);
+}
+
+/* Handles the message as if it was received from the given port of the peer. */
+static void ice_context_receive(IceContext *ctx, const StunBuffer *b, int port) {
+	OrtpEvent *ev = ortp_event_new(ORTP_EVENT_STUN_PACKET_RECEIVED);
+	OrtpEventData *data = ortp_event_get_data(ev);
+	struct addrinfo *ai = bctbx_ip_address_to_addrinfo(AF_INET, SOCK_DGRAM, PEER_IP, port);
+
+	data->packet = allocb(b->size, 0);
+	memcpy(data->packet->b_wptr, b->data, b->size);
+	data->packet->b_wptr += b->size;
+	ortp_sockaddr_to_recvaddr((struct sockaddr *)&ctx->local_addr, &data->packet->recv_addr);
+	memcpy(&data->source_addr, ai->ai_addr, ai->ai_addrlen);
+	data->source_addrlen = (socklen_t)ai->ai_addrlen;
+	data->info.socket_type = OrtpRTPSocket;
+	bctbx_freeaddrinfo(ai);
+	ice_handle_stun_packet(ctx->cl, ctx->rtp_session, data);
+	ortp_event_destroy(ev);
+}
+
+/* Writes a binding request, whose MESSAGE-INTEGRITY is computed with the password, and returns its place. */
+static uint8_t *binding_request_init(StunBuffer *b, uint32_t tag, const char *username, const char *pwd) {
+	const uint8_t zeros[MS_STUN_MESSAGE_INTEGRITY_LENGTH] = {0};
+	size_t size;
+	char *hmac;
+
+	stun_buffer_init(b, tag);
+	stun_buffer_add_attribute(b, MS_STUN_ATTR_USERNAME, username, (uint16_t)strlen(username));
+	stun_buffer_add(b, zeros, (4 - (strlen(username) % 4)) % 4);
+	stun_buffer_add_attribute(b, MS_ICE_ATTR_PRIORITY, zeros, 4);
+	stun_buffer_add_attribute(b, MS_ICE_ATTR_ICE_CONTROLLED, zeros, 8);
+	size = b->size;
+	stun_buffer_add_attribute(b, MS_STUN_ATTR_MESSAGE_INTEGRITY, zeros, sizeof(zeros));
+	hmac = ms_stun_calculate_integrity_short_term((const char *)b->data, size, pwd);
+	memcpy(b->data + size + 4, hmac, MS_STUN_MESSAGE_INTEGRITY_LENGTH);
+	ms_free(hmac);
+	stun_buffer_add_attribute(b, MS_STUN_ATTR_FINGERPRINT, zeros, 4);
+	return b->data + size + 4;
+}
+
+/* Every accepted binding request comes from a new port, hence adds a peer reflexive candidate. */
+static void ice_binding_request_credentials(void) {
+	IceContext ctx;
+	StunBuffer b;
+	uint8_t *integrity;
+	uint32_t tag;
+
+	ice_context_init(&ctx);
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 1, int, "%d");
+
+	binding_request_init(&b, 1, LOCAL_UFRAG ":remotefrag", "anotherpassword");
+	ice_context_receive(&ctx, &b, PEER_PORT + 1);
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 1, int, "%d");
+
+	/* The whole MESSAGE-INTEGRITY is compared, even when it has a zero byte. */
+	for (tag = 2; tag < 100000; tag++) {
+		integrity = binding_request_init(&b, tag, LOCAL_UFRAG ":remotefrag", LOCAL_PWD);
+		if (integrity[0] == 0) break;
+	}
+	BC_ASSERT_EQUAL(integrity[0], 0, int, "%d");
+	integrity[1] ^= 0xff;
+	ice_context_receive(&ctx, &b, PEER_PORT + 2);
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 1, int, "%d");
+
+	/* The first part of the username is the whole local ufrag. */
+	binding_request_init(&b, 1, ":remotefrag", LOCAL_PWD);
+	ice_context_receive(&ctx, &b, PEER_PORT + 3);
+	binding_request_init(&b, 1, "local:remotefrag", LOCAL_PWD);
+	ice_context_receive(&ctx, &b, PEER_PORT + 4);
+	binding_request_init(&b, 1, LOCAL_UFRAG "s:remotefrag", LOCAL_PWD);
+	ice_context_receive(&ctx, &b, PEER_PORT + 5);
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 1, int, "%d");
+
+	/* The right credentials, with the same MESSAGE-INTEGRITY as above. */
+	binding_request_init(&b, tag, LOCAL_UFRAG ":remotefrag", LOCAL_PWD);
+	ice_context_receive(&ctx, &b, PEER_PORT + 6);
+	BC_ASSERT_EQUAL((int)bctbx_list_size(ctx.cl->remote_candidates), 2, int, "%d");
+
+	ice_context_uninit(&ctx);
+}
+
 static int ice_tester_before_all(void) {
 	ortp_init();
 	return 0;
@@ -131,6 +253,7 @@ static int ice_tester_after_all(void) {
 
 static test_t tests[] = {
     TEST_NO_TAG("STUN message parsing", stun_message_parsing),
+    TEST_NO_TAG("ICE binding request credentials", ice_binding_request_credentials),
 };
 
 test_suite_t ice_test_suite = {

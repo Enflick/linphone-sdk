@@ -2125,7 +2125,7 @@ static int ice_check_received_binding_request_integrity(const IceCheckList *cl,
 	/* ... and then restore the length with fingerprint. */
 	newlen = htons(ms_stun_message_get_length(msg));
 	memcpy(lenpos, &newlen, sizeof(uint16_t));
-	if (strcmp(ms_stun_message_get_message_integrity(msg), hmac) != 0) {
+	if (memcmp(ms_stun_message_get_message_integrity(msg), hmac, MS_STUN_MESSAGE_INTEGRITY_LENGTH) != 0) {
 		ms_error("ice: Wrong MESSAGE-INTEGRITY in received binding request");
 		if (!cl->session->check_message_integrity && ms_stun_message_dummy_message_integrity_enabled(msg)) {
 			ms_message("ice: skipping message integrity check for cl [%p]", cl);
@@ -2146,7 +2146,9 @@ static int ice_check_received_binding_request_username(const IceCheckList *cl,
                                                        const MSStunAddress *remote_addr) {
 	const char *username = ms_stun_message_get_username(msg);
 	const char *colon = strchr(username, ':');
-	if ((colon == NULL) || (strncmp(username, ice_check_list_local_ufrag(cl), colon - username) != 0)) {
+	const char *local_ufrag = ice_check_list_local_ufrag(cl);
+	if ((colon == NULL) || ((size_t)(colon - username) != strlen(local_ufrag)) ||
+	    (strncmp(username, local_ufrag, colon - username) != 0)) {
 		ms_error("ice: Wrong USERNAME attribute (colon=%p)", colon);
 		ice_send_error_response(rtp_session, evt_data, msg, remote_addr, MS_STUN_ERROR_CODE_UNAUTHORIZED,
 		                        "Wrong USERNAME attribute");
