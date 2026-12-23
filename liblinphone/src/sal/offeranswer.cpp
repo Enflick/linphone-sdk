@@ -192,24 +192,12 @@ bool OfferAnswerEngine::onlyTelephoneEvent(const std::list<OrtpPayloadType *> &l
 
 OrtpPayloadType *OfferAnswerEngine::genericMatch(const std::list<OrtpPayloadType *> &local_payloads,
                                                  const OrtpPayloadType *refpt,
-                                                 const std::list<OrtpPayloadType *> &remote_payloads) {
+                                                 BCTBX_UNUSED(const std::list<OrtpPayloadType *> &remote_payloads)) {
 	for (const auto &pt : local_payloads) {
-		// ms_message("local_payload (%s/%i/%i) vs ref (%s/%i/%i)", pt->mime_type, pt->clock_rate, pt->channels, refpt->mime_type, refpt->clock_rate, refpt->channels);
 		if (pt->mime_type && refpt->mime_type && strcasecmp(pt->mime_type, refpt->mime_type) == 0 &&
 		    pt->clock_rate == refpt->clock_rate && pt->channels == refpt->channels)
 			return payload_type_clone(pt);
 	}
-	// TN patch
-	// We need to check and match from the remote payloads as well
-	for (const auto & pt : remote_payloads) {
-		// ms_message("remote_payload (%s/%i/%i) vs ref (%s/%i/%i)", pt->mime_type, pt->clock_rate, pt->channels, refpt->mime_type, refpt->clock_rate, refpt->channels);
-		if ( pt->mime_type && refpt->mime_type
-			&& strcasecmp(pt->mime_type, refpt->mime_type)==0
-			&& pt->clock_rate==refpt->clock_rate
-			&& pt->channels==refpt->channels)
-			return payload_type_clone(pt);
-	}
-	// TN patch
 	return NULL;
 }
 
@@ -221,10 +209,36 @@ PayloadType *OfferAnswerEngine::findPayloadTypeBestMatch(const std::list<OrtpPay
                                                          const std::list<OrtpPayloadType *> &remote_payloads,
                                                          bool reading_response) {
 	// TN patch
-	// Always use genericMatch to keep the logic simple, the original logic was picking the wrong payload type
-	(void)reading_response;
+	// Prefer an exact match over the codec specific providers, which were picking the wrong payload type.
+	PayloadType *ret = OfferAnswerEngine::genericMatch(local_payloads, refpt, remote_payloads);
+	// When a stream is inactive, refpt->mime_type might be null
+	if (ret || !refpt->mime_type) return ret;
+
+	// The remote may use telephone-event with another clock rate than the audio codec, usually 8000.
+	if (strcasecmp(refpt->mime_type, "telephone-event") == 0) {
+		for (const auto &pt : local_payloads) {
+			if (pt->mime_type && strcasecmp(pt->mime_type, refpt->mime_type) == 0) {
+				ret = payload_type_clone(pt);
+				ret->clock_rate = refpt->clock_rate;
+				return ret;
+			}
+		}
+		return NULL;
+	}
 	// TN patch
-	return OfferAnswerEngine::genericMatch(local_payloads, refpt, remote_payloads);
+
+	MSOfferAnswerContext *ctx = ms_factory_create_offer_answer_context(mMsFactory, refpt->mime_type);
+	if (ctx) {
+		ms_message("Doing offer/answer processing with specific provider for codec [%s]", refpt->mime_type);
+		auto local_payloads_list = Utils::listToBctbxList(local_payloads);
+		auto remote_payloads_list = Utils::listToBctbxList(remote_payloads);
+		ret = ms_offer_answer_context_match_payload(ctx, local_payloads_list, refpt, remote_payloads_list,
+		                                            reading_response);
+		bctbx_list_free(local_payloads_list);
+		bctbx_list_free(remote_payloads_list);
+		ms_offer_answer_context_destroy(ctx);
+	}
+	return ret;
 }
 
 std::list<OrtpPayloadType *> OfferAnswerEngine::matchPayloads(const std::list<OrtpPayloadType *> &local,
