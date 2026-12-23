@@ -4664,7 +4664,16 @@ void MediaSessionPrivate::reinviteToRecoverFromConnectionLoss() {
 	        << "] is going to be updated (reINVITE) in order to recover from lost connectivity";
 
 	// TN patch
-	auto deferredTask = [this]() -> LinphoneStatus {
+	std::weak_ptr<CallSession> weakSession = q->getSharedFromThis();
+	auto deferredTask = [this, weakSession]() -> LinphoneStatus {
+
+	// The task may be run long after it was queued: do nothing if the session is gone or has ended meanwhile.
+	const auto session = weakSession.lock();
+	if (!session || state == CallSession::State::End || state == CallSession::State::Error ||
+	    state == CallSession::State::Released) {
+		lInfo() << "MediaSessionPrivate::reinviteToRecoverFromConnectionLoss() -> the session has ended";
+		return 0;
+	}
 
 	L_Q();
 	lInfo() << "MediaSessionPrivate::reinviteToRecoverFromConnectionLoss() -> deferredTask()";
