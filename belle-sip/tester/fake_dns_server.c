@@ -120,19 +120,19 @@ static uint8_t *put_records(uint8_t *p, const rule_t *rule, int *count) {
 	char *item, *next;
 
 	strcpy(data, rule->data);
-	if (rule->type == FakeDnsSRV) {
-		char *target = strchr(data, ' ') + 1;
-		p = put_record_header(p, rule->type, rule->ttl, 6 + (int)strlen(target) + 2);
-		p = put16(p, 1); /* priority */
-		p = put16(p, 1); /* weight */
-		p = put16(p, atoi(data));
-		*count = 1;
-		return put_name(p, target);
-	}
 	for (item = data; item; item = next) {
 		int size = rule->type == FakeDnsA ? 4 : 16;
 		next = strchr(item, ',');
 		if (next) *next++ = '\0';
+		if (rule->type == FakeDnsSRV) {
+			char *target = strchr(item, ' ') + 1;
+			p = put_record_header(p, rule->type, rule->ttl, 6 + (int)strlen(target) + 2);
+			p = put16(p, ++*count); /* priority */
+			p = put16(p, 1);        /* weight */
+			p = put16(p, atoi(item));
+			p = put_name(p, target);
+			continue;
+		}
 		p = put_record_header(p, rule->type, rule->ttl, size);
 		if (inet_pton(rule->type == FakeDnsA ? AF_INET : AF_INET6, item, p) != 1) abort();
 		p += size;

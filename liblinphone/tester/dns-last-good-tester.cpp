@@ -38,13 +38,18 @@
 #include "bctoolbox/vconnect.h"
 #include "mediastreamer2/ice.h"
 
+#include "call/call.h"
+#include "conference/session/media-session.h"
+#include "conference/session/streams.h"
 #include "fake_dns_server.h"
 #include "liblinphone_tester.h"
+#include "nat/nat-policy.h"
 #include "sal/sal.h"
 #include "shared_tester_functions.h"
 #include "tester_utils.h"
 
 using namespace std;
+using LinphonePrivate::NatPolicy;
 
 /* BC_ASSERT_STRING_EQUAL for std::string, temporary ones included */
 #define ASSERT_STRING_IS(actual, expected)                                                                             \
@@ -57,10 +62,12 @@ namespace {
 
 constexpr const char *sipHost = "sip.example.org";
 constexpr const char *turnHost = "stun.example.org";
+constexpr const char *turnSrvHost = "turn.example.org"; // it has only an SRV record, whose target is turnHost
+constexpr const char *turnSrv = "_turn._udp.turn.example.org";
 constexpr const char *tlsUri = "sip:sip.example.org:5061;transport=tls";
 constexpr const char *lastGoodLog = "DNS last good fallback: ";
 
-/* Keeps the belle-sip logs, because they tell which addresses a channel tries, and when. */
+/* Keeps the logs of a library, belle-sip by default, because they tell which addresses a channel tries, and when. */
 class LogCapture {
 public:
 	struct Line {
@@ -69,15 +76,15 @@ public:
 		string text;
 	};
 
-	LogCapture() {
-		mLevelMask = bctbx_get_log_level_mask("belle-sip");
-		bctbx_set_log_level("belle-sip", BCTBX_LOG_MESSAGE);
+	explicit LogCapture(const char *domain = "belle-sip") : mDomain(domain) {
+		mLevelMask = bctbx_get_log_level_mask(mDomain);
+		bctbx_set_log_level(mDomain, BCTBX_LOG_MESSAGE);
 		mHandler = bctbx_create_log_handler(onLog, [](bctbx_log_handler_t *handler) { bctbx_free(handler); }, this);
 		bctbx_add_log_handler(mHandler);
 	}
 	~LogCapture() {
 		bctbx_remove_log_handler(mHandler);
-		bctbx_set_log_level_mask("belle-sip", (int)mLevelMask);
+		bctbx_set_log_level_mask(mDomain, (int)mLevelMask);
 	}
 	void clear() {
 		lock_guard<mutex> lock(mMutex);
@@ -95,13 +102,14 @@ public:
 private:
 	static void onLog(void *info, const char *domain, BctbxLogLevel level, const char *format, va_list args) {
 		auto self = static_cast<LogCapture *>(info);
-		if (!domain || strcmp(domain, "belle-sip") != 0) return;
+		if (!domain || strcmp(domain, self->mDomain) != 0) return;
 		char text[512];
 		vsnprintf(text, sizeof(text), format, args);
 		lock_guard<mutex> lock(self->mMutex);
 		self->mLines.push_back({bctbx_get_cur_time_ms(), level, text});
 	}
 
+	const char *mDomain;
 	bctbx_log_handler_t *mHandler;
 	unsigned int mLevelMask;
 	mutex mMutex;
@@ -201,6 +209,7 @@ public:
 		string proxy = tlsUri;
 		bool fallback = true;
 		int maxAge = 86400;
+		int waitMs = 3000;
 		bool ipv6 = false;
 	};
 
@@ -229,7 +238,7 @@ public:
 		     << "[misc]\nuuid=5e8b1d3c-6c1f-4b7e-9d3a-2f0c1a7b9e10\nauto_iterate=0\n";
 		if (settings.fallback) {
 			text << "[net]\ndns_last_good_fallback=1\ndns_last_good_max_age=" << settings.maxAge
-			     << "\ndns_last_good_wait_ms=3000\n";
+			     << "\ndns_last_good_wait_ms=" << settings.waitMs << "\n";
 		}
 		LinphoneConfig *config = linphone_config_new_from_buffer(text.str().c_str());
 		LinphoneCoreCbs *cbs = linphone_factory_create_core_cbs(linphone_factory_get());
@@ -300,6 +309,7 @@ public:
 		fake_dns_server_fail(mDns, host, FakeDnsA, failure);
 		fake_dns_server_fail(mDns, host, FakeDnsAAAA, failure);
 		fake_dns_server_fail(mDns, (string("_sips._tcp.") + host).c_str(), FakeDnsSRV, failure);
+		fake_dns_server_fail(mDns, (string("_turn._udp.") + host).c_str(), FakeDnsSRV, failure);
 	}
 
 	/* The address list that the file has for a host, and the time when it was confirmed. Empty if there is none. */
@@ -318,9 +328,9 @@ public:
 		}
 		return "";
 	}
-	void writeFile(const string &addresses, time_t confirmed) const {
+	void writeFile(const string &addresses, time_t confirmed, const char *host = sipHost) const {
 		ofstream file(mFile);
-		file << "belle-sip-dns-last-good 1\n" << sipHost << " " << (long long)confirmed << " " << addresses << "\n";
+		file << "belle-sip-dns-last-good 1\n" << host << " " << (long long)confirmed << " " << addresses << "\n";
 	}
 
 	/* The remembered address was used once, for this host and this reason. Returns its age, or -1. */
@@ -695,6 +705,213 @@ void turnAfterFailedLookup() {
 	linphone_core_manager_destroy(pauline);
 }
 
+/* The TURN server is set without a port, so its SRV records give the port and the address. */
+void turnThroughSrvAfterFailedLookup() {
+	LinphoneCoreManager *pauline = linphone_core_manager_new("pauline_tcp_rc");
+	string endpoint = string(linphone_core_get_account_creator_url(pauline->lc)) + "accounts/me/services/turn";
+	{
+		LastGoodTest t;
+		t.answerDns(sipHost, "127.0.0.1", 60);
+		t.answerDns(turnHost, "127.0.0.1", 60);
+		t.answerDns("subscribe.example.org", "127.0.0.1", 60);
+		BC_ASSERT_TRUE(t.registers([&] { t.startCore({}); }));
+		t.mOther = pauline->lc;
+
+		/* The first call gets the server, with its port, and the credentials. */
+		setNewTurnPolicy(t.mCore, endpoint);
+		int expected = callWithIce(t, pauline);
+		BC_ASSERT_GREATER(expected, 1, int, "%d");
+		LinphoneNatPolicy *policy = linphone_core_get_nat_policy(t.mCore);
+		string server = linphone_nat_policy_get_stun_server(policy);
+		string username = linphone_nat_policy_get_stun_server_username(policy);
+		auto colon = server.find(':');
+		string port = colon == string::npos ? "3478" : server.substr(colon + 1);
+
+		auto setSrvPolicy = [&] {
+			LinphoneNatPolicy *srvPolicy = linphone_core_create_nat_policy(t.mCore);
+			linphone_nat_policy_enable_ice(srvPolicy, TRUE);
+			linphone_nat_policy_enable_turn(srvPolicy, TRUE);
+			linphone_nat_policy_set_stun_server(srvPolicy, turnSrvHost);
+			linphone_nat_policy_set_stun_server_username(srvPolicy, username.c_str());
+			linphone_core_set_nat_policy(t.mCore, srvPolicy);
+			linphone_nat_policy_unref(srvPolicy);
+		};
+		fake_dns_server_answer(t.mDns, turnSrv, FakeDnsSRV, 60, (port + " " + turnHost).c_str());
+		setSrvPolicy();
+		BC_ASSERT_EQUAL(callWithIce(t, pauline), expected, int, "%d");
+		t.checkLastGoodNotUsed();
+		ASSERT_STRING_IS(t.savedAddresses(turnSrv), "127.0.0.1:" + port);
+		ASSERT_STRING_IS(t.savedAddresses(turnSrvHost), "");
+
+		/* A policy keeps its first good answer, so use a new one. */
+		t.failDns(turnHost, FakeDnsNxDomain);
+		for (auto failure : {FakeDnsNxDomain, FakeDnsDrop}) {
+			t.failDns(turnSrvHost, failure);
+			setSrvPolicy();
+			BC_ASSERT_EQUAL(callWithIce(t, pauline), expected, int, "%d");
+			t.checkLastGoodUsed(turnSrvHost, failure == FakeDnsDrop ? "timeout" : "failed");
+		}
+	}
+	linphone_core_manager_destroy(pauline);
+}
+
+/* Several callers can wait for the lookup of the same policy. Each of them can cancel its own callback. */
+void cancelledTurnLookup() {
+	LastGoodTest t;
+	t.failDns(sipHost, FakeDnsNxDomain);
+	t.failDns(turnHost, FakeDnsDrop);
+	t.writeFile("127.0.0.1", time(nullptr), turnHost);
+	t.startCore({});
+	LinphoneNatPolicy *cPolicy = linphone_core_create_nat_policy(t.mCore);
+	NatPolicy *policy = NatPolicy::toCpp(cPolicy);
+	policy->enableTurn(true);
+	policy->setStunServer(string(turnHost) + ":3478");
+	int first = 0, second = 0;
+
+	auto firstHandle = policy->getStunServerAddrinfoAsync([&](const struct addrinfo *addresses) {
+		BC_ASSERT_PTR_NOT_NULL(addresses);
+		++first;
+	});
+	auto secondHandle = policy->getStunServerAddrinfoAsync([&](const struct addrinfo *) { ++second; });
+	BC_ASSERT_NOT_EQUAL(firstHandle, 0, unsigned, "%u");
+	BC_ASSERT_NOT_EQUAL(secondHandle, 0, unsigned, "%u");
+	BC_ASSERT_NOT_EQUAL(firstHandle, secondHandle, unsigned, "%u");
+	policy->cancelAsync(secondHandle);
+	BC_ASSERT_TRUE(t.waitUntil([&] { return first == 1; }, 10000));
+	t.wait(300);
+	BC_ASSERT_EQUAL(first, 1, int, "%d");
+	BC_ASSERT_EQUAL(second, 0, int, "%d");
+	t.checkLastGoodUsed(turnHost, "timeout");
+
+	/* The first callback cancels the second one, like a call that ends another one. */
+	first = second = 0;
+	secondHandle = 0;
+	policy->getStunServerAddrinfoAsync([&](const struct addrinfo *) {
+		++first;
+		policy->cancelAsync(secondHandle);
+	});
+	secondHandle = policy->getStunServerAddrinfoAsync([&](const struct addrinfo *) { ++second; });
+	BC_ASSERT_TRUE(t.waitUntil([&] { return first == 1; }, 10000));
+	t.wait(300);
+	BC_ASSERT_EQUAL(first, 1, int, "%d");
+	BC_ASSERT_EQUAL(second, 0, int, "%d");
+
+	/* There is no handle when the callback has already been called: first a lookup, then its answer, which is kept. */
+	first = second = 0;
+	t.answerDns(turnHost, "127.0.0.1", 60);
+	BC_ASSERT_NOT_EQUAL(policy->getStunServerAddrinfoAsync([&](const struct addrinfo *) { ++first; }), 0, unsigned,
+	                    "%u");
+	BC_ASSERT_TRUE(t.waitUntil([&] { return first == 1; }, 10000));
+	BC_ASSERT_EQUAL(policy->getStunServerAddrinfoAsync([&](const struct addrinfo *) { ++second; }), 0, unsigned, "%u");
+	BC_ASSERT_EQUAL(second, 1, int, "%d");
+	linphone_nat_policy_unref(cPolicy);
+}
+
+/* The call ends while it waits for a lookup that another caller of its policy has started. Its callback must not be
+ * called later, because the call is destroyed. If it is, it writes an "ICE: " log line, or it crashes before.
+ * AddressSanitizer reports it in both cases. */
+void callEndedDuringTurnLookup() {
+	LastGoodTest t;
+	LogCapture iceLogs("liblinphone");
+	LastGoodTest::Settings settings;
+	settings.waitMs = 8000; // the call must be released before
+	t.failDns(sipHost, FakeDnsNxDomain);
+	t.failDns(turnHost, FakeDnsDrop);
+	t.writeFile("127.0.0.1", time(nullptr), turnHost);
+	t.startCore(settings);
+	LinphoneNatPolicy *policy = linphone_core_create_nat_policy(t.mCore);
+	linphone_nat_policy_enable_ice(policy, TRUE);
+	linphone_nat_policy_enable_turn(policy, TRUE);
+	linphone_nat_policy_set_stun_server(policy, (string(turnHost) + ":3478").c_str());
+	linphone_core_set_nat_policy(t.mCore, policy);
+
+	int called = 0;
+	NatPolicy::toCpp(policy)->getStunServerAddrinfoAsync([&](const struct addrinfo *) { ++called; });
+	LinphoneCall *call = linphone_core_invite(t.mCore, "sip:pauline@sip.example.org");
+	if (BC_ASSERT_PTR_NOT_NULL(call)) {
+		linphone_call_ref(call);
+		t.wait(500);
+		BC_ASSERT_EQUAL(linphone_call_get_state(call), LinphoneCallStateOutgoingInit, int, "%d");
+		linphone_call_terminate(call);
+		BC_ASSERT_TRUE(t.waitUntil([&] { return linphone_call_get_state(call) == LinphoneCallStateReleased; }, 5000));
+		linphone_call_unref(call);
+	}
+	BC_ASSERT_EQUAL(called, 0, int, "%d"); /* the lookup still waits */
+	iceLogs.clear();
+	BC_ASSERT_TRUE(t.waitUntil([&] { return called == 1; }, 12000));
+	t.wait(300);
+	BC_ASSERT_EQUAL(called, 1, int, "%d");
+	BC_ASSERT_EQUAL((int)iceLogs.find("ICE: ").size(), 0, int, "%d");
+	t.checkLastGoodUsed(turnHost, "timeout");
+	linphone_nat_policy_unref(policy);
+}
+
+/* The core gets a new TURN policy while a call waits for the lookup of the first one, and the call gathers its
+ * candidates again. The lookup of the new policy fails at once, so this second gathering isn't in progress. */
+void checkTurnPolicyChangedDuringLookup(bool endCall) {
+	LastGoodTest t;
+	LogCapture iceLogs("liblinphone");
+	t.failDns(sipHost, FakeDnsNxDomain);
+	t.failDns(turnHost, FakeDnsNxDomain);
+	fake_dns_server_set_delay(t.mDns, turnHost, FakeDnsA, 1500);
+	t.startCore({});
+	auto setPolicy = [&](const string &server) {
+		LinphoneNatPolicy *policy = linphone_core_create_nat_policy(t.mCore);
+		linphone_nat_policy_enable_ice(policy, TRUE);
+		linphone_nat_policy_enable_turn(policy, TRUE);
+		linphone_nat_policy_set_stun_server(policy, server.c_str());
+		linphone_core_set_nat_policy(t.mCore, policy);
+		linphone_nat_policy_unref(policy);
+	};
+	setPolicy(string(turnHost) + ":3478");
+	/* An app can keep a policy that it has replaced, so the lookup goes on after the end of the call. */
+	LinphoneNatPolicy *keptPolicy = endCall ? linphone_nat_policy_ref(linphone_core_get_nat_policy(t.mCore)) : nullptr;
+
+	/* The INVITE waits for the end of the gathering. The main loop doesn't run before the second one. */
+	LinphoneCall *call = linphone_core_invite(t.mCore, "sip:pauline@sip.example.org");
+	if (BC_ASSERT_PTR_NOT_NULL(call)) {
+		linphone_call_ref(call);
+		BC_ASSERT_EQUAL(linphone_call_get_state(call), LinphoneCallStateOutgoingInit, int, "%d");
+
+		/* What a call does to recover from a connection loss, without the reINVITE */
+		setPolicy("turn2.example.org:3478");
+		auto stack = static_cast<belle_sip_stack_t *>(linphone_core_get_sal(t.mCore)->getStackImpl());
+		auto session = LinphonePrivate::Call::toCpp(call)->getMediaSession();
+		session->setNatPolicy(NatPolicy::toCpp(linphone_core_get_nat_policy(t.mCore))->getSharedFromThis());
+		belle_sip_stack_set_resolver_send_error(stack, -1);
+		BC_ASSERT_FALSE(session->getStreamsGroup().prepare());
+		belle_sip_stack_set_resolver_send_error(stack, 0);
+		session = nullptr;
+		BC_ASSERT_EQUAL(linphone_call_get_state(call), LinphoneCallStateOutgoingInit, int, "%d");
+
+		if (endCall) {
+			linphone_call_terminate(call);
+			BC_ASSERT_TRUE(
+			    t.waitUntil([&] { return linphone_call_get_state(call) == LinphoneCallStateReleased; }, 1000));
+			linphone_call_unref(call);
+			iceLogs.clear();
+			t.wait(3000);
+			BC_ASSERT_EQUAL((int)iceLogs.find("ICE: ").size(), 0, int, "%d");
+		} else {
+			/* The INVITE leaves when the first lookup ends. It fails then, because the SIP host has no address. */
+			BC_ASSERT_TRUE(
+			    t.waitUntil([&] { return linphone_call_get_state(call) != LinphoneCallStateOutgoingInit; }, 10000));
+			BC_ASSERT_GREATER((int)iceLogs.find("to LinphoneCallOutgoingProgress").size(), 1, int, "%d");
+			linphone_call_terminate(call);
+			linphone_call_unref(call);
+		}
+	}
+	if (keptPolicy) linphone_nat_policy_unref(keptPolicy);
+}
+
+void turnPolicyChangedDuringLookup() {
+	checkTurnPolicyChangedDuringLookup(false);
+}
+
+void callEndedAfterTurnPolicyChange() {
+	checkTurnPolicyChangedDuringLookup(true);
+}
+
 test_t dns_last_good_tests[] = {
     TEST_NO_TAG("Register after a failed lookup", registerAfterFailedLookup),
     TEST_NO_TAG("Register after a failed lookup with IPv6 on", registerAfterFailedLookupWithIpv6),
@@ -708,6 +925,11 @@ test_t dns_last_good_tests[] = {
     TEST_NO_TAG("Restart", restart),
     TEST_NO_TAG("Restart with an expired file", restartWithExpiredFile),
     TEST_NO_TAG("TURN after a failed lookup", turnAfterFailedLookup),
+    TEST_NO_TAG("TURN found through SRV after a failed lookup", turnThroughSrvAfterFailedLookup),
+    TEST_NO_TAG("TURN lookup with a cancelled callback", cancelledTurnLookup),
+    TEST_NO_TAG("Call ended during the TURN lookup", callEndedDuringTurnLookup),
+    TEST_NO_TAG("TURN policy changed during its lookup", turnPolicyChangedDuringLookup),
+    TEST_NO_TAG("Call ended after a TURN policy change", callEndedAfterTurnPolicyChange),
     TEST_NO_TAG("Fallback off", fallbackOff),
 };
 

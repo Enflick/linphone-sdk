@@ -225,15 +225,17 @@ void NatPolicy::stunServerResolved(belle_sip_resolver_results_t *results) {
 	/*
 	 * - Make a copy of the notify functions to invoke, to prevent a risk that the map is being
 	 * modified while being iterated.
+	 * - Skip the functions that a previous one has cancelled, for example by ending another call: their owner may be
+	 * gone.
+	 * - Keep the functions that were added meanwhile: with a remembered answer, they wait for a new resolution.
 	 * - Protect against a possible deletion of the NatPolicy object while invoking the notify functions.
 	 */
 	ref();
 	auto copyOfResultFunctions = mResolverResultsFunctions;
-	for (auto &p : copyOfResultFunctions)
+	for (auto &p : copyOfResultFunctions) {
+		if (mResolverResultsFunctions.erase(p.first) == 0) continue;
 		p.second(ais);
-	/* Keep the functions that were added meanwhile: with a remembered answer, they wait for a new resolution. */
-	for (auto &p : copyOfResultFunctions)
-		mResolverResultsFunctions.erase(p.first);
+	}
 	unref();
 }
 
@@ -299,8 +301,12 @@ NatPolicy::getStunServerAddrinfoAsync(const std::function<void(const struct addr
 	dropRememberedResults();
 	if (stunServerActivated() && (mResolverResults == nullptr)) {
 		/* need to request resolution */
-		mResolverResultsFunctions[++sAsyncHandleGenerator] = onResults;
-		if (resolveStunServer()) return sAsyncHandleGenerator;
+		const AsyncHandle handle = ++sAsyncHandleGenerator;
+		mResolverResultsFunctions[handle] = onResults;
+		resolveStunServer();
+		/* The function is still there unless the resolution has finished synchronously. It may also wait for a
+		 * resolution that was already in progress. */
+		if (mResolverResultsFunctions.count(handle) != 0) return handle;
 	} else {
 		/* results already available, invoke the lambda immediately.*/
 		onResults(mResolverResults ? belle_sip_resolver_results_get_addrinfos(mResolverResults) : nullptr);

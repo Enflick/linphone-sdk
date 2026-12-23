@@ -185,6 +185,7 @@ struct belle_sip_resolver_results {
 	struct addrinfo *ai_list;
 	bctbx_list_t *srv_list;
 	char *name;
+	char *srv_name; /* where the last good fallback keeps these addresses, if they come from SRV records */
 	uint32_t ttl;
 	uint8_t remembered; /* the addresses are the last good ones of the host, not an answer from DNS */
 };
@@ -193,6 +194,7 @@ static void belle_sip_resolver_results_destroy(belle_sip_resolver_results_t *obj
 	if (obj->ai_list) bctbx_freeaddrinfo(obj->ai_list);
 	bctbx_list_free_with_data(obj->srv_list, belle_sip_object_unref);
 	if (obj->name) bctbx_free(obj->name);
+	if (obj->srv_name) belle_sip_free(obj->srv_name);
 }
 
 BELLE_SIP_DECLARE_NO_IMPLEMENTED_INTERFACES(belle_sip_resolver_results_t);
@@ -335,6 +337,7 @@ struct belle_sip_combined_resolver_context {
 	belle_sip_resolver_callback_t cb;
 	void *cb_data;
 	char *name;
+	char *srv_name; /* see last_good_srv_name() */
 	int port;
 	int family;
 	struct addrinfo *final_results;
@@ -345,6 +348,7 @@ struct belle_sip_combined_resolver_context {
 	int a_fallback_ttl;
 	unsigned char srv_completed;
 	unsigned char a_fallback_completed;
+	unsigned char final_results_from_srv;
 };
 
 struct belle_sip_dual_resolver_context {
@@ -367,6 +371,7 @@ struct belle_sip_last_good_resolver_context {
 	belle_sip_resolver_callback_t cb;
 	void *cb_data;
 	char *name;
+	char *srv_name; /* see last_good_srv_name() */
 	int port;
 	int family;
 	belle_sip_resolver_context_t *lookup_ctx;
@@ -717,6 +722,10 @@ static void combined_resolver_context_notify(belle_sip_resolver_context_t *obj) 
 	belle_sip_combined_resolver_context_t *ctx = BELLE_SIP_COMBINED_RESOLVER_CONTEXT(obj);
 	belle_sip_resolver_results_t *results = belle_sip_resolver_results_create(
 	    ctx->name, ctx->final_results, ctx->srv_results, BELLE_SIP_RESOLVER_CONTEXT(obj)->min_ttl);
+	if (ctx->final_results_from_srv) {
+		results->srv_name = ctx->srv_name;
+		ctx->srv_name = NULL;
+	}
 	ctx->cb(ctx->cb_data, results);
 	belle_sip_object_unref(results);
 	ctx->final_results = NULL;
@@ -1491,6 +1500,10 @@ static void belle_sip_combined_resolver_context_destroy(belle_sip_combined_resol
 		belle_sip_free(obj->name);
 		obj->name = NULL;
 	}
+	if (obj->srv_name) {
+		belle_sip_free(obj->srv_name);
+		obj->srv_name = NULL;
+	}
 	if (obj->srv_ctx) {
 		belle_sip_object_unref(obj->srv_ctx);
 		obj->srv_ctx = NULL;
@@ -1607,6 +1620,7 @@ static void belle_sip_last_good_resolver_context_destroy(belle_sip_last_good_res
 	last_good_resolver_context_release_lookup(obj);
 	if (obj->results) belle_sip_object_unref(obj->results);
 	belle_sip_free(obj->name);
+	if (obj->srv_name) belle_sip_free(obj->srv_name);
 }
 
 static void simple_resolver_context_cancel(belle_sip_resolver_context_t *obj) {
@@ -1707,6 +1721,19 @@ BELLE_SIP_INSTANCIATE_CUSTOM_VPTR_BEGIN(belle_sip_last_good_resolver_context_t){
 	return belle_sip_strdup_printf("_%s._udp.", service);
 }
 
+/* Returns the name under which the last good fallback remembers what the SRV records of this service give, or NULL. */
+static char *last_good_srv_name(const char *service, const char *transport, const char *name) {
+	char *srv_prefix, *srv_name;
+
+	/* A SIP channel checks the certificate against the name of the SRV target, which a remembered answer doesn't have.
+	 * TURN checks it against the name of its own server. */
+	if (service == NULL || strcasecmp(service, "sip") == 0) return NULL;
+	srv_prefix = srv_prefix_from_service_and_transport(service, transport);
+	srv_name = belle_sip_concat(srv_prefix, name, NULL);
+	belle_sip_free(srv_prefix);
+	return srv_name;
+}
+
 static void combined_resolver_context_check_finished(belle_sip_combined_resolver_context_t *obj, uint32_t ttl) {
 	belle_sip_list_t *elem;
 	struct addrinfo *final = NULL;
@@ -1731,6 +1758,7 @@ static void combined_resolver_context_check_finished(belle_sip_combined_resolver
 				srv->dont_free_a_results = TRUE;
 			}
 			obj->final_results = final;
+			obj->final_results_from_srv = final != NULL;
 		}
 	}
 	if (obj->srv_completed && obj->a_fallback_completed) {
@@ -1872,6 +1900,7 @@ static belle_sip_resolver_context_t *resolve_from_dns(belle_sip_stack_t *stack,
 		ctx->cb = cb;
 		ctx->cb_data = data;
 		ctx->name = belle_sip_strdup(name);
+		ctx->srv_name = last_good_srv_name(service, transport, name);
 		ctx->port = port;
 		belle_sip_object_set_name((belle_sip_object_t *)ctx, ctx->name);
 		if (family == 0) family = AF_UNSPEC;
@@ -2048,32 +2077,68 @@ static belle_sip_resolver_context_t *resolve_a_from_dns(
 	return NULL;
 }
 
-/* Returns the usable addresses that the stack remembers for this host, in the shape of an answer from DNS, or NULL. */
-static belle_sip_resolver_results_t *
-get_remembered_results(belle_sip_stack_t *stack, const char *name, int port, int family, const char *lookup_status) {
-	struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+/* Returns the usable addresses that the stack remembers for this host, in the shape of an answer from DNS, or NULL.
+ * If srv_name isn't NULL, those that its SRV records gave are used instead if there are any, even when the host's own
+ * ones are newer: one lookup without an SRV answer is enough to confirm these, with a port that may be wrong. */
+static belle_sip_resolver_results_t *get_remembered_results(
+    belle_sip_stack_t *stack, const char *name, const char *srv_name, int port, int family, const char *lookup_status) {
+	belle_sip_dns_last_good_address_t host_addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	belle_sip_dns_last_good_address_t srv_addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	const belle_sip_dns_last_good_address_t *addresses = host_addresses;
 	belle_sip_resolver_results_t *results;
 	struct addrinfo *ai_list = NULL;
 	int64_t age = 0;
-	int i, count;
+	int i, count, from_srv = FALSE;
 
 	/* The fallback may have been turned off, or the addresses may have expired, since the lookup started. */
 	if (!stack->dns_last_good) return NULL;
-	count = belle_sip_dns_last_good_get(stack->dns_last_good, name, addresses, &age);
+	count = belle_sip_dns_last_good_get(stack->dns_last_good, name, host_addresses, &age);
+	if (srv_name) {
+		int64_t srv_age = 0;
+		int srv_count = belle_sip_dns_last_good_get(stack->dns_last_good, srv_name, srv_addresses, &srv_age);
+		if (srv_count > 0) {
+			addresses = srv_addresses;
+			count = srv_count;
+			age = srv_age;
+			from_srv = TRUE;
+		}
+	}
 	for (i = 0; i < count; ++i) {
 		char ip[INET_ADDRSTRLEN];
-		if (!inet_ntop(AF_INET, (void *)&addresses[i], ip, sizeof(ip))) continue;
+		if (!inet_ntop(AF_INET, (void *)&addresses[i].ip, ip, sizeof(ip))) continue;
 		/* Like DNS answers: IPv4 is mapped to IPv6 unless the caller asks for IPv4. */
-		ai_list = ai_list_append(
-		    ai_list, bctbx_ip_address_to_addrinfo(family == AF_INET ? AF_INET : AF_INET6, SOCK_STREAM, ip, port));
+		ai_list = ai_list_append(ai_list,
+		                         bctbx_ip_address_to_addrinfo(family == AF_INET ? AF_INET : AF_INET6, SOCK_STREAM, ip,
+		                                                      addresses[i].port != 0 ? addresses[i].port : port));
 	}
 	if (!ai_list) return NULL;
 	/* Horizon parses this line (CALL-2153): don't change its text. It must not contain the address. */
 	belle_sip_error("DNS last good fallback: using the remembered address of [%s], age [%lld] s, lookup [%s]", name,
 	                (long long)age, lookup_status);
 	results = belle_sip_resolver_results_create(name, ai_list, NULL, belle_sip_remembered_answer_ttl);
+	if (from_srv) results->srv_name = belle_sip_strdup(srv_name);
 	results->remembered = TRUE;
 	return results;
+}
+
+static int is_ipv4_address(const struct addrinfo *ai, struct sockaddr_in *ipv4) {
+	struct sockaddr_storage addr;
+	socklen_t addrlen = sizeof(addr);
+
+	/* With IPv6 on, IPv4 addresses are mapped to IPv6. */
+	bctbx_sockaddr_remove_v4_mapping(ai->ai_addr, (struct sockaddr *)&addr, &addrlen);
+	if (addr.ss_family != AF_INET) return FALSE;
+	memcpy(ipv4, &addr, sizeof(*ipv4));
+	return TRUE;
+}
+
+static int has_ipv4_address(const struct addrinfo *ai_list) {
+	struct sockaddr_in ipv4;
+	const struct addrinfo *ai;
+	for (ai = ai_list; ai != NULL; ai = ai->ai_next) {
+		if (is_ipv4_address(ai, &ipv4)) return TRUE;
+	}
+	return FALSE;
 }
 
 /* Takes the fresh addresses of the host itself that a lookup in progress already has. Returns NULL if there is none. */
@@ -2098,7 +2163,8 @@ static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_result
 
 	last_good_resolver_context_release_lookup(ctx);
 	if (!results->ai_list) {
-		ctx->results = get_remembered_results(ctx->base.stack, ctx->name, ctx->port, ctx->family, "failed");
+		ctx->results =
+		    get_remembered_results(ctx->base.stack, ctx->name, ctx->srv_name, ctx->port, ctx->family, "failed");
 	}
 	if (!ctx->results) ctx->results = (belle_sip_resolver_results_t *)belle_sip_object_ref(results);
 	belle_sip_resolver_context_notify(BELLE_SIP_RESOLVER_CONTEXT(ctx));
@@ -2107,9 +2173,20 @@ static void last_good_resolver_lookup_done(void *data, belle_sip_resolver_result
 static int last_good_resolver_wait_timeout(void *data, unsigned int event) {
 	belle_sip_last_good_resolver_context_t *ctx = BELLE_SIP_LAST_GOOD_RESOLVER_CONTEXT(data);
 
-	if (ctx->lookup_ctx) ctx->results = take_partial_results(ctx->lookup_ctx);
+	belle_sip_resolver_results_t *partial = ctx->lookup_ctx ? take_partial_results(ctx->lookup_ctx) : NULL;
+
+	if (!partial || !has_ipv4_address(partial->ai_list)) {
+		ctx->results =
+		    get_remembered_results(ctx->base.stack, ctx->name, ctx->srv_name, ctx->port, ctx->family, "timeout");
+	}
 	if (!ctx->results) {
-		ctx->results = get_remembered_results(ctx->base.stack, ctx->name, ctx->port, ctx->family, "timeout");
+		ctx->results = partial;
+	} else if (partial) {
+		/* Only IPv6 has arrived, which may not work on this network: try the remembered IPv4 addresses first. A SIP
+		 * channel goes on to the IPv6 ones if they fail. ICE doesn't, as it uses one address only: accepted. */
+		ctx->results->ai_list = ai_list_append(ctx->results->ai_list, partial->ai_list);
+		partial->ai_list = NULL;
+		belle_sip_object_unref(partial);
 	}
 	/* The addresses expired during the wait: leave the lookup go on until its own limits. */
 	if (!ctx->results) return BELLE_SIP_STOP;
@@ -2138,6 +2215,7 @@ static belle_sip_resolver_context_t *resolve_with_last_good(belle_sip_stack_t *s
 	ctx->cb = cb;
 	ctx->cb_data = data;
 	ctx->name = belle_sip_strdup(name);
+	if (service) ctx->srv_name = last_good_srv_name(service, transport, name);
 	ctx->port = port;
 	ctx->family = family;
 	belle_sip_object_set_name((belle_sip_object_t *)ctx, ctx->name);
@@ -2174,7 +2252,11 @@ belle_sip_resolver_context_t *belle_sip_stack_resolve(belle_sip_stack_t *stack,
                                                       int family,
                                                       belle_sip_resolver_callback_t cb,
                                                       void *data) {
-	if (has_remembered_addresses(stack, name)) {
+	char *srv_name = stack->dns_last_good ? last_good_srv_name(service, transport, name) : NULL;
+	int remembered = has_remembered_addresses(stack, name) || (srv_name && has_remembered_addresses(stack, srv_name));
+
+	if (srv_name) belle_sip_free(srv_name);
+	if (remembered) {
 		return resolve_with_last_good(stack, service ? service : "sip", transport, name, port, family, cb, data);
 	}
 	return resolve_from_dns(stack, service, transport, name, port, family, cb, data);
@@ -2188,18 +2270,19 @@ belle_sip_resolver_context_t *belle_sip_stack_resolve_a(
 	return resolve_a_from_dns(stack, name, port, family, cb, data);
 }
 
-static int add_ipv4_address(struct in_addr *addresses, int count, const struct addrinfo *ai) {
-	struct sockaddr_storage addr;
-	socklen_t addrlen = sizeof(addr);
+static int
+add_ipv4_address(belle_sip_dns_last_good_address_t *addresses, int count, const struct addrinfo *ai, int with_port) {
+	struct sockaddr_in ipv4;
+	uint16_t port;
 	int i;
 
-	/* With IPv6 on, IPv4 addresses are mapped to IPv6. */
-	bctbx_sockaddr_remove_v4_mapping(ai->ai_addr, (struct sockaddr *)&addr, &addrlen);
-	if (addr.ss_family != AF_INET || count == BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES) return count;
+	if (count == BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES || !is_ipv4_address(ai, &ipv4)) return count;
+	port = with_port ? ntohs(ipv4.sin_port) : 0;
 	for (i = 0; i < count; ++i) {
-		if (addresses[i].s_addr == ((struct sockaddr_in *)&addr)->sin_addr.s_addr) return count;
+		if (addresses[i].ip.s_addr == ipv4.sin_addr.s_addr && addresses[i].port == port) return count;
 	}
-	addresses[count] = ((struct sockaddr_in *)&addr)->sin_addr;
+	addresses[count].ip = ipv4.sin_addr;
+	addresses[count].port = port;
 	return count + 1;
 }
 
@@ -2207,13 +2290,19 @@ void belle_sip_stack_dns_last_good_confirm(belle_sip_stack_t *stack,
                                            const belle_sip_resolver_results_t *results,
                                            const struct addrinfo *connected,
                                            int by_tls_handshake) {
-	struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	belle_sip_dns_last_good_address_t addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	struct sockaddr_storage nat64;
+	socklen_t nat64_len = sizeof(nat64);
+	struct sockaddr_in ipv4;
+	int from_srv;
 	struct addrinfo *ai;
 	int count = 0;
 
 	if (!stack->dns_last_good || !results) return;
-	/* The addresses that come from SRV records belong to other hosts and ports. */
-	if (results->srv_list) return;
+	/* The addresses that come from SRV records belong to other hosts and ports: they are never remembered under the
+	 * name of this host. */
+	from_srv = results->srv_name != NULL;
+	if (results->srv_list && !from_srv) return;
 	/* Otherwise an address would confirm itself forever while DNS fails. */
 	if (results->remembered && !by_tls_handshake) return;
 	/* Nothing was looked up if the name is an IP address. */
@@ -2223,12 +2312,25 @@ void belle_sip_stack_dns_last_good_confirm(belle_sip_stack_t *stack,
 		return;
 	}
 
-	if (connected) count = add_ipv4_address(addresses, count, connected);
+	if (connected && bctbx_sockaddr_is_nat64(connected->ai_addr)) {
+		/* On an IPv6-only network, Apple's getaddrinfo() also gives the NAT64 form of a remembered IPv4 address. */
+		bctbx_sockaddr_remove_nat64_mapping(connected->ai_addr, (struct sockaddr *)&nat64, &nat64_len);
+		for (ai = results->ai_list; ai != NULL; ai = ai->ai_next) {
+			if (is_ipv4_address(ai, &ipv4) && ipv4.sin_addr.s_addr == ((struct sockaddr_in *)&nat64)->sin_addr.s_addr)
+				connected = ai;
+		}
+	}
+	if (connected) {
+		count = add_ipv4_address(addresses, count, connected, from_srv);
+		/* A remembered answer can also have fresh IPv6 addresses, which tell nothing about the remembered ones. */
+		if (results->remembered && count == 0) return;
+	}
 	for (ai = results->ai_list; ai != NULL; ai = ai->ai_next) {
-		count = add_ipv4_address(addresses, count, ai);
+		count = add_ipv4_address(addresses, count, ai, from_srv);
 	}
 	if (count > 0) {
-		belle_sip_dns_last_good_set(stack->dns_last_good, results->name, addresses, count, results->remembered);
+		belle_sip_dns_last_good_set(stack->dns_last_good, from_srv ? results->srv_name : results->name, addresses,
+		                            count, results->remembered);
 	}
 }
 

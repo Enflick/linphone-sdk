@@ -167,6 +167,7 @@ private:
 	bool needIceGathering();
 	void gatheringFinished();
 	void deleteSession();
+	void cancelStunServerResolution();
 	void checkSession(IceRole role, bool preferIpv6DefaultCandidates);
 	int gatherIceCandidates();
 	int gatherSflrxIceCandidates(const struct addrinfo *stunServerAi);
@@ -179,6 +180,7 @@ private:
 	IceSession *mIceSession = nullptr;
 	IceServiceListener *mListener = nullptr;
 	NatPolicy::AsyncHandle mAsyncStunResolverHandle{};
+	std::shared_ptr<NatPolicy> mAsyncStunResolverPolicy; // The one that gave the handle: the call may change its own.
 	int mSflrxGatheringStatus = 0;
 	bool mGatheringFinished = false;
 	bool mAllowLateIce = false;

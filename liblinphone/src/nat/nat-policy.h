@@ -124,8 +124,11 @@ public:
 
 	const struct addrinfo *getStunServerAddrinfo();
 	/* Resolve stun server asynchronously.
-	 * If results are already available, onResults() is invoked synchronously and the function returns 0.
-	 * Otherwise, it returns a handle to the asynchronous operation, that may be used to later cancel it.
+	 * If results are already available, or if the resolution finishes at once, onResults() is invoked synchronously and
+	 * the function returns 0.
+	 * Otherwise, onResults() is still to be invoked, even if another caller has started the resolution, and the
+	 * function returns a handle. If what onResults() uses is destroyed before, the handle must be given to
+	 * cancelAsync().
 	 */
 	AsyncHandle getStunServerAddrinfoAsync(const ResolverResultsFn &onResults);
 	void cancelAsync(AsyncHandle h);

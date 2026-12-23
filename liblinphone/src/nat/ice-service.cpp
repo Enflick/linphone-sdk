@@ -429,8 +429,11 @@ int IceService::gatherIceCandidates() {
 	addPredefinedSflrxCandidates(natPolicy);
 	if (natPolicy && natPolicy->stunServerActivated()) {
 		mSflrxGatheringStatus = 1; // Assume gathering is in progress.
-		mAsyncStunResolverHandle = natPolicy->getStunServerAddrinfoAsync([this](const struct addrinfo *stunServerAi) {
-			mAsyncStunResolverHandle = 0;
+		const auto handle = natPolicy->getStunServerAddrinfoAsync([this](const struct addrinfo *stunServerAi) {
+			if (!mInsideGatherIceCandidates) {
+				mAsyncStunResolverHandle = 0;
+				mAsyncStunResolverPolicy = nullptr;
+			}
 			mSflrxGatheringStatus = gatherSflrxIceCandidates(stunServerAi);
 			if (mSflrxGatheringStatus != 1 && !mInsideGatherIceCandidates) {
 				/* case where ICE gathering is finally not in progress, but prepare() returned true to
@@ -438,6 +441,13 @@ int IceService::gatherIceCandidates() {
 				notifyEndOfPrepare();
 			}
 		});
+		/* The previous gathering may still wait for its own resolution. This one replaces it if it is in progress.
+		 * Otherwise only the end of the previous one can run the actions that wait for it, so don't cancel it. */
+		if (mSflrxGatheringStatus == 1) cancelStunServerResolution();
+		if (handle != 0) {
+			mAsyncStunResolverHandle = handle;
+			mAsyncStunResolverPolicy = natPolicy;
+		}
 		return mSflrxGatheringStatus;
 	} else {
 		lInfo() << "ICE is used without STUN server";
@@ -871,13 +881,16 @@ void IceService::finish() {
 	deleteSession();
 }
 
+void IceService::cancelStunServerResolution() {
+	if (mAsyncStunResolverHandle == 0) return;
+	mAsyncStunResolverPolicy->cancelAsync(mAsyncStunResolverHandle);
+	mAsyncStunResolverHandle = 0;
+	mAsyncStunResolverPolicy = nullptr;
+}
+
 void IceService::deleteSession() {
 	if (!mIceSession) return;
-	if (mAsyncStunResolverHandle != 0) {
-		auto natPolicy = getMediaSessionPrivate().getNatPolicy();
-		if (natPolicy) natPolicy->cancelAsync(mAsyncStunResolverHandle);
-		mAsyncStunResolverHandle = 0;
-	}
+	cancelStunServerResolution();
 	/* clear all check lists */
 	for (auto &stream : mStreamsGroup.getStreams()) {
 		if (stream) {

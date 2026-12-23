@@ -46,7 +46,8 @@ BELLESIP_EXPORT void fake_dns_server_destroy(fake_dns_server_t *server);
 /* The address in the format that belle_sip_stack_set_dns_servers() accepts, "[127.0.0.1]:port". */
 BELLESIP_EXPORT const char *fake_dns_server_get_address(const fake_dns_server_t *server);
 
-/* Answers with records. data is a comma-separated list of IP addresses for A and AAAA, and "port target" for SRV. */
+/* Answers with records. data is a comma-separated list, of IP addresses for A and AAAA, and of "port target" for SRV,
+ * the preferred one first. */
 BELLESIP_EXPORT void
 fake_dns_server_answer(fake_dns_server_t *server, const char *name, fake_dns_type_t type, int ttl, const char *data);
 

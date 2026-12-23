@@ -79,7 +79,8 @@ BELLESIP_EXPORT const char *belle_sip_resolver_results_get_name(const belle_sip_
 /**
  * Fork-internal, used only by liblinphone.
  * @return TRUE if the addresses are the last good ones that the stack remembers for this host, given because DNS failed
- * or took too long. FALSE for an answer from DNS.
+ * or took too long. The IPv6 addresses that DNS has given in the meantime, if any, come after them. FALSE for an answer
+ * from DNS.
  **/
 BELLESIP_EXPORT int belle_sip_resolver_results_is_remembered(const belle_sip_resolver_results_t *obj);
 
@@ -87,8 +88,10 @@ BELLESIP_EXPORT int belle_sip_resolver_results_is_remembered(const belle_sip_res
  * Fork-internal, used only by liblinphone and by the SIP channels.
  * Remember the IPv4 addresses of an answer as the last good ones of its host. The resolver doesn't know what an address
  * is for, so the one who asked for it confirms it. Must be called from the thread that runs the stack's main loop.
- * It does nothing when the fallback is off, when the answer comes from SRV records (their targets are other hosts), or
- * when the answer is itself a remembered one, unless a new TLS handshake has just validated it.
+ * If the answer comes from SRV records, they are remembered with their ports, only for the lookups with the same
+ * service and transport. It does nothing when the fallback is off, when the answer comes from the SRV records of the
+ * "sip" service (the certificate is checked against the name of the SRV target, which isn't remembered), or when the
+ * answer is itself a remembered one, unless a new TLS handshake with one of its IPv4 addresses has just validated it.
  * @param stack the belle_sip_stack_t
  * @param results the answer to remember.
  * @param connected the address of the answer that is in use, remembered first. May be NULL.

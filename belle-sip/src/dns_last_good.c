@@ -22,12 +22,13 @@
 #include <time.h>
 
 /*
- * The file is this header, then one line per host: "<host> <unix time of the last confirmation> <ip>[,<ip>...]".
+ * The file is this header, then one line per host:
+ * "<host> <unix time of the last confirmation> <ip>[:<port>][,<ip>[:<port>]...]".
  */
 #define FILE_HEADER "belle-sip-dns-last-good 1"
 
 #define MAX_HOST_LENGTH 255
-/* Longer than any valid line: a host, a 64 bits number, and the addresses. */
+/* Longer than any valid line: a host, a 64 bits number, and the addresses with their ports. */
 #define MAX_LINE_SIZE 512
 
 static const int default_max_age_s = 86400;
@@ -39,9 +40,9 @@ typedef struct last_good_host {
 	char name[MAX_HOST_LENGTH + 1];
 	int64_t confirmed; /* unix time, in seconds */
 	int64_t saved;     /* value of confirmed in the file, 0 if the file doesn't have these addresses */
-	struct in_addr saved_first; /* first address in the file, if saved isn't 0 */
+	belle_sip_dns_last_good_address_t saved_first; /* first address in the file, if saved isn't 0 */
 	int count;
-	struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
+	belle_sip_dns_last_good_address_t addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES];
 } last_good_host_t;
 
 struct belle_sip_dns_last_good {
@@ -73,23 +74,44 @@ static last_good_host_t *find_host(const belle_sip_dns_last_good_t *store, const
 	return NULL;
 }
 
-static int has_address(const last_good_host_t *host, struct in_addr address) {
+static int is_same_address(const belle_sip_dns_last_good_address_t *a, const belle_sip_dns_last_good_address_t *b) {
+	return a->ip.s_addr == b->ip.s_addr && a->port == b->port;
+}
+
+static int has_address(const last_good_host_t *host, const belle_sip_dns_last_good_address_t *address) {
 	int i;
 	for (i = 0; i < host->count; ++i) {
-		if (host->addresses[i].s_addr == address.s_addr) return TRUE;
+		if (is_same_address(&host->addresses[i], address)) return TRUE;
 	}
 	return FALSE;
 }
 
 /* The order isn't compared: a DNS server can rotate its answers, and the file doesn't need a new write for that.
  * belle_sip_dns_last_good_set() checks the first address of a remembered answer itself. */
-static int has_same_addresses(const last_good_host_t *host, const struct in_addr *addresses, int count) {
+static int
+has_same_addresses(const last_good_host_t *host, const belle_sip_dns_last_good_address_t *addresses, int count) {
 	int i;
 	if (host->count != count) return FALSE;
 	for (i = 0; i < count; ++i) {
-		if (!has_address(host, addresses[i])) return FALSE;
+		if (!has_address(host, &addresses[i])) return FALSE;
 	}
 	return TRUE;
+}
+
+/* Parses "<ip>[:<port>]". */
+static int parse_address(char *text, belle_sip_dns_last_good_address_t *address) {
+	char *port = strchr(text, ':');
+
+	if (port) {
+		char *end = NULL;
+		long value;
+		*port++ = '\0';
+		if (*port < '1' || *port > '9') return -1;
+		value = strtol(port, &end, 10);
+		if (*end != '\0' || value > 65535) return -1;
+		address->port = (uint16_t)value;
+	}
+	return inet_pton(AF_INET, text, &address->ip) == 1 ? 0 : -1;
 }
 
 static int parse_host_line(char *line, last_good_host_t *host) {
@@ -114,7 +136,7 @@ static int parse_host_line(char *line, last_good_host_t *host) {
 		char *next = strchr(address, ',');
 		if (next) *next++ = '\0';
 		if (host->count == BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES) return -1;
-		if (inet_pton(AF_INET, address, &host->addresses[host->count]) != 1) return -1;
+		if (parse_address(address, &host->addresses[host->count]) != 0) return -1;
 		host->count++;
 		address = next;
 	}
@@ -169,8 +191,9 @@ static int write_hosts(const belle_sip_dns_last_good_t *store, FILE *f) {
 		if (fprintf(f, "%s %lld", host->name, (long long)host->confirmed) < 0) return -1;
 		for (j = 0; j < host->count; ++j) {
 			char ip[INET_ADDRSTRLEN];
-			if (!inet_ntop(AF_INET, (void *)&host->addresses[j], ip, sizeof(ip))) return -1;
+			if (!inet_ntop(AF_INET, (void *)&host->addresses[j].ip, ip, sizeof(ip))) return -1;
 			if (fprintf(f, "%c%s", j == 0 ? ' ' : ',', ip) < 0) return -1;
+			if (host->addresses[j].port != 0 && fprintf(f, ":%i", (int)host->addresses[j].port) < 0) return -1;
 		}
 		if (fputc('\n', f) == EOF) return -1;
 	}
@@ -242,7 +265,7 @@ int belle_sip_dns_last_good_get_wait_ms(const belle_sip_dns_last_good_t *store) 
 
 int belle_sip_dns_last_good_get(const belle_sip_dns_last_good_t *store,
                                 const char *name,
-                                struct in_addr addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES],
+                                belle_sip_dns_last_good_address_t addresses[BELLE_SIP_DNS_LAST_GOOD_MAX_ADDRESSES],
                                 int64_t *age_s) {
 	const last_good_host_t *host = find_host(store, name);
 	int64_t age;
@@ -251,13 +274,16 @@ int belle_sip_dns_last_good_get(const belle_sip_dns_last_good_t *store,
 	age = last_good_now(store) - host->confirmed;
 	/* A time in the future means that the clock moved back: the real age is unknown. */
 	if (age < 0 || age > store->max_age_s) return 0;
-	if (addresses) memcpy(addresses, host->addresses, host->count * sizeof(struct in_addr));
+	if (addresses) memcpy(addresses, host->addresses, host->count * sizeof(*addresses));
 	if (age_s) *age_s = age;
 	return host->count;
 }
 
-void belle_sip_dns_last_good_set(
-    belle_sip_dns_last_good_t *store, const char *name, const struct in_addr *addresses, int count, int remembered) {
+void belle_sip_dns_last_good_set(belle_sip_dns_last_good_t *store,
+                                 const char *name,
+                                 const belle_sip_dns_last_good_address_t *addresses,
+                                 int count,
+                                 int remembered) {
 	last_good_host_t *host = find_host(store, name);
 	int64_t now = last_good_now(store);
 
@@ -280,8 +306,8 @@ void belle_sip_dns_last_good_set(
 	if (!has_same_addresses(host, addresses, count)) host->saved = 0;
 	/* DNS didn't rotate a remembered answer: its first address is the one that has just connected. If the file has
 	 * another one first, which may be dead, a restart would try that one again. */
-	if (remembered && addresses[0].s_addr != host->saved_first.s_addr) host->saved = 0;
-	memcpy(host->addresses, addresses, count * sizeof(struct in_addr));
+	if (remembered && !is_same_address(&addresses[0], &host->saved_first)) host->saved = 0;
+	memcpy(host->addresses, addresses, count * sizeof(*addresses));
 	host->count = count;
 	host->confirmed = now;
 	if (host->saved > now || now - host->saved > save_period_s) save_file(store);

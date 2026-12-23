@@ -1162,13 +1162,16 @@ static void mdns_queries(void) {
 #define LAST_GOOD_HOST "sip.last-good.example.org"
 #define LAST_GOOD_INVALID_HOST "sip.last-good.invalid"
 #define LAST_GOOD_SRV "_sip._tcp." LAST_GOOD_HOST
+#define LAST_GOOD_TURN_SRV "_turn._udp." LAST_GOOD_HOST
 #define LAST_GOOD_SRV_TARGET "target.last-good.example.org"
+#define LAST_GOOD_SRV_TARGET2 "target2.last-good.example.org"
 #define LAST_GOOD_HEADER "belle-sip-dns-last-good 1\n"
 #define LAST_GOOD_PORT 5061
-/* A lookup that waits for DNS until the default limit of 3 s */
+/* A lookup that waits for DNS until the default limit of 3 s. The lower limit proves the wait. The upper one is large
+ * for a loaded machine, and still less than the limits of the resolver itself, 15 s by default. */
 #define ASSERT_WAITED_3S(t)                                                                                            \
 	BC_ASSERT_GREATER((t)->elapsed_ms, 2990, int, "%d");                                                               \
-	BC_ASSERT_LOWER((t)->elapsed_ms, 3500, int, "%d")
+	BC_ASSERT_LOWER((t)->elapsed_ms, 8000, int, "%d")
 
 #ifdef HAVE_DNS_SERVICE
 /* Not in a header: only used to make answers that DNS Service can't be told to give. */
@@ -1181,6 +1184,7 @@ typedef struct last_good_tester {
 	fake_dns_server_t *dns;
 	unsigned char dns_engine;
 	const char *host; /* the host whose lookups fail after break_dns() */
+	const char *service, *transport; /* of the lookups with SRV */
 	char *file;
 	belle_sip_resolver_context_t *resolver_ctx;
 	belle_sip_resolver_results_t *results;
@@ -1220,6 +1224,8 @@ static last_good_tester_t *last_good_tester_new(unsigned char dns_engine) {
 	t->dns = fake_dns_server_new();
 	t->dns_engine = dns_engine;
 	t->host = dns_engine == BELLE_SIP_DNS_DNS_C ? LAST_GOOD_HOST : LAST_GOOD_INVALID_HOST;
+	t->service = "sip";
+	t->transport = "tcp";
 	t->file = bc_tester_file("dns-last-good-test.txt");
 	remove(t->file);
 	t->log_handler = bctbx_create_log_handler(last_good_on_log, last_good_on_log_handler_destroy, t);
@@ -1261,7 +1267,8 @@ static void last_good_start(last_good_tester_t *t, const char *host, int port, i
 	last_good_tester_reset(t);
 	t->start_ms = belle_sip_time_ms();
 	if (with_srv) {
-		t->resolver_ctx = belle_sip_stack_resolve(t->stack, "sip", "tcp", host, port, family, last_good_on_results, t);
+		t->resolver_ctx =
+		    belle_sip_stack_resolve(t->stack, t->service, t->transport, host, port, family, last_good_on_results, t);
 	} else {
 		t->resolver_ctx = belle_sip_stack_resolve_a(t->stack, host, port, family, last_good_on_results, t);
 	}
@@ -1279,6 +1286,7 @@ static void last_good_break_dns(last_good_tester_t *t, fake_dns_failure_t failur
 	fake_dns_server_fail(t->dns, LAST_GOOD_HOST, FakeDnsA, failure);
 	fake_dns_server_fail(t->dns, LAST_GOOD_HOST, FakeDnsAAAA, failure);
 	fake_dns_server_fail(t->dns, LAST_GOOD_SRV, FakeDnsSRV, failure);
+	fake_dns_server_fail(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, failure);
 }
 
 /* Checks the addresses with their order, and that each has the port and the family. */
@@ -1334,12 +1342,12 @@ last_good_check_remembered(last_good_tester_t *t, const char *expected, int port
 	BC_ASSERT_GREATER(age, 0, int, "%d");
 }
 
-/* Checks the age in the log line. The clock may tick between the confirmation and the use. */
+/* Checks the age in the log line. It can be more than expected on a loaded machine. */
 static void last_good_check_age(last_good_tester_t *t, int expected) {
 	const char *field = strstr(t->log_line, "age [");
 	int age = field ? atoi(field + strlen("age [")) : -1;
 	BC_ASSERT_GREATER(age, expected, int, "%d");
-	BC_ASSERT_LOWER(age, expected + 2, int, "%d");
+	BC_ASSERT_LOWER(age, expected + 20, int, "%d");
 }
 
 static void last_good_check_failed(last_good_tester_t *t) {
@@ -1401,7 +1409,8 @@ static bool_t last_good_file_exists(const char *path) {
 }
 
 /* Reads the only host of the file. Returns its time, or 0. */
-static long long last_good_read_file(const last_good_tester_t *t, const char *expected_addresses) {
+static long long
+last_good_read_file_of(const last_good_tester_t *t, const char *expected_host, const char *expected_addresses) {
 	char header[64] = "", host[256] = "", addresses[256] = "";
 	long long confirmed = 0;
 	int fields = 0;
@@ -1415,9 +1424,23 @@ static long long last_good_read_file(const last_good_tester_t *t, const char *ex
 	}
 	BC_ASSERT_EQUAL(fields, 3, int, "%d");
 	BC_ASSERT_STRING_EQUAL(header, LAST_GOOD_HEADER);
-	BC_ASSERT_STRING_EQUAL(host, t->host);
+	BC_ASSERT_STRING_EQUAL(host, expected_host);
 	BC_ASSERT_STRING_EQUAL(addresses, expected_addresses);
 	return confirmed;
+}
+
+static long long last_good_read_file(const last_good_tester_t *t, const char *expected_addresses) {
+	return last_good_read_file_of(t, t->host, expected_addresses);
+}
+
+/* Confirms the last answer like a TLS handshake with one of its addresses. */
+static void last_good_confirm_by_handshake(last_good_tester_t *t, int connected) {
+	const struct addrinfo *ai;
+	if (!BC_ASSERT_PTR_NOT_NULL(t->results)) return;
+	ai = belle_sip_resolver_results_get_addrinfos(t->results);
+	for (; connected > 0 && ai; --connected)
+		ai = ai->ai_next;
+	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, ai, TRUE);
 }
 
 static void last_good_run(void (*test)(unsigned char dns_engine)) {
@@ -1585,11 +1608,13 @@ static void last_good_fresh_address_before_slow_srv(void) {
 	last_good_check_fresh(t, "198.51.100.1", LAST_GOOD_PORT, AF_INET);
 	BC_ASSERT_EQUAL(belle_sip_resolver_results_get_ttl(t->results), 60, int, "%d");
 	ASSERT_WAITED_3S(t);
+	BC_ASSERT_LOWER(t->elapsed_ms, 3900, int, "%d");
 
 	/* Same with neither the SRV nor the AAAA answer */
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, TRUE);
 	last_good_check_fresh(t, "::ffff:198.51.100.1", LAST_GOOD_PORT, AF_INET6);
 	ASSERT_WAITED_3S(t);
+	BC_ASSERT_LOWER(t->elapsed_ms, 3900, int, "%d");
 	last_good_tester_destroy(t);
 }
 
@@ -1603,13 +1628,35 @@ static void last_good_fresh_address_before_slow_aaaa(void) {
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
 	last_good_check_fresh(t, "::ffff:198.51.100.1,::ffff:198.51.100.2", LAST_GOOD_PORT, AF_INET6);
 	ASSERT_WAITED_3S(t);
+	BC_ASSERT_LOWER(t->elapsed_ms, 3900, int, "%d"); /* without the 3 s limit, AAAA gets 3 s more after the address */
 
-	/* The other way round */
+	/* The other way round: IPv6 may not work on this network, so the remembered IPv4 address comes first. */
+	last_good_confirm(t, "192.0.2.1", AF_INET, 0);
+	last_good_break_dns(t, FakeDnsDrop);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsAAAA, 60, "2001:db8::1");
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 5000);
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+	last_good_check_remembered(t, "::ffff:192.0.2.1,2001:db8::1", LAST_GOOD_PORT, AF_INET6, "timeout");
+	last_good_check_age(t, 5003); /* the wait included */
+	ASSERT_WAITED_3S(t);
+
+	/* A handshake with the fresh IPv6 address tells nothing about the remembered one. */
+	last_good_confirm_by_handshake(t, 1);
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+	last_good_check_remembered(t, "::ffff:192.0.2.1", LAST_GOOD_PORT, AF_INET6, "failed");
+	last_good_check_age(t, 5003);
+
+	/* One with the remembered address renews it, and doesn't save the IPv6 one. */
 	last_good_break_dns(t, FakeDnsDrop);
 	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsAAAA, 60, "2001:db8::1");
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
-	last_good_check_fresh(t, "2001:db8::1", LAST_GOOD_PORT, AF_INET6);
-	ASSERT_WAITED_3S(t);
+	last_good_confirm_by_handshake(t, 0);
+	last_good_read_file(t, "192.0.2.1");
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+	last_good_check_remembered(t, "::ffff:192.0.2.1", LAST_GOOD_PORT, AF_INET6, "failed");
+	last_good_check_age(t, 0);
 	last_good_tester_destroy(t);
 }
 
@@ -1657,7 +1704,7 @@ static void last_good_srv_target(void) {
 	last_good_check_remembered(t, "192.0.2.1", LAST_GOOD_PORT, AF_INET, "timeout");
 	ASSERT_WAITED_3S(t);
 
-	/* An address that comes from SRV is given, but never remembered, neither for the host nor for the target. */
+	/* A SIP address that comes from SRV is given, but never remembered, neither for the host nor for the target. */
 	fake_dns_server_answer(t->dns, LAST_GOOD_SRV_TARGET, FakeDnsA, 60, "203.0.113.1");
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET, TRUE);
 	last_good_check_fresh(t, "203.0.113.1", 5070, AF_INET);
@@ -1863,10 +1910,12 @@ static void last_good_cancelled_lookup_engine(unsigned char dns_engine) {
 	/* After the answer, it does nothing. */
 	last_good_break_dns(t, FakeDnsNxDomain);
 	last_good_start(t, t->host, LAST_GOOD_PORT, AF_INET, FALSE);
-	belle_sip_object_ref(t->resolver_ctx);
-	BC_ASSERT_TRUE(wait_for(t->stack, &t->callback_count, 1, 2000));
-	BC_ASSERT_EQUAL(belle_sip_resolver_context_cancel(t->resolver_ctx), -1, int, "%d");
-	belle_sip_object_unref(t->resolver_ctx);
+	if (t->resolver_ctx) { /* NULL if the answer has come at once: nothing to cancel then */
+		belle_sip_object_ref(t->resolver_ctx);
+		BC_ASSERT_TRUE(wait_for(t->stack, &t->callback_count, 1, 2000));
+		BC_ASSERT_EQUAL(belle_sip_resolver_context_cancel(t->resolver_ctx), -1, int, "%d");
+		belle_sip_object_unref(t->resolver_ctx);
+	}
 	last_good_check_remembered(t, "192.0.2.1", LAST_GOOD_PORT, AF_INET, "failed");
 	belle_sip_stack_sleep(t->stack, 3500);
 	BC_ASSERT_EQUAL(t->callback_count, 1, int, "%d");
@@ -1923,17 +1972,31 @@ static void last_good_no_remembered_address(void) {
 	last_good_tester_destroy(t);
 }
 
-/* The address is still usable when the lookup starts, but not when the wait ends. */
+/* The address is still usable when the lookup starts, but not when the wait ends: it expires between 4 and 5 s after
+ * its confirmation, and the wait is 6 s. So the lookup can start up to 4 s late. */
 static void last_good_expired_during_the_wait(void) {
 	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	last_good_new_stack(t, 0, 6000);
 	last_good_confirm(t, "192.0.2.1", AF_INET, 0);
 	last_good_break_dns(t, FakeDnsDrop);
-	belle_sip_stack_set_dns_timeout(t->stack, 5000);
-	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 86400 - 2);
+	belle_sip_stack_set_dns_timeout(t->stack, 7000);
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 86400 - 4);
 	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET, FALSE);
 	last_good_check_failed(t);
-	BC_ASSERT_GREATER(t->elapsed_ms, 4990, int, "%d");
-	BC_ASSERT_LOWER(t->elapsed_ms, 6500, int, "%d");
+	BC_ASSERT_GREATER(t->elapsed_ms, 6990, int, "%d");
+	BC_ASSERT_LOWER(t->elapsed_ms, 12000, int, "%d");
+
+	/* A fresh IPv6 address is then used alone, at the end of the wait. */
+	belle_sip_stack_set_dns_timeout(t->stack, 15000);
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 0);
+	last_good_confirm(t, "192.0.2.1", AF_INET, 0);
+	last_good_break_dns(t, FakeDnsDrop);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsAAAA, 60, "2001:db8::1");
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 86400 - 4);
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+	last_good_check_fresh(t, "2001:db8::1", LAST_GOOD_PORT, AF_INET6);
+	BC_ASSERT_GREATER(t->elapsed_ms, 5990, int, "%d");
+	BC_ASSERT_LOWER(t->elapsed_ms, 9000, int, "%d");
 	last_good_tester_destroy(t);
 }
 
@@ -2075,6 +2138,14 @@ static void last_good_damaged_file_engine(unsigned char dns_engine) {
 	    " 1700000000 192.0.2.1\n",                            /* no host */
 	    "other.example.org 1700000000 "
 	    "192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5,192.0.2.6,192.0.2.7,192.0.2.8,192.0.2.9\n",
+	    "other.example.org 1700000000 192.0.2.1:\n",                     /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:0\n",                    /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:65536\n",                /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:99999999999999999999\n", /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:-1\n",                   /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:44x\n",                  /* bad port */
+	    "other.example.org 1700000000 192.0.2.1:443:1\n",                /* bad port */
+	    "other.example.org 1700000000 :443\n",                           /* no address */
 	    "\n",
 	    "other.example.org 1700000000 192.0.2.1", /* truncated */
 	    "\x01\x02\xff\xfe",
@@ -2205,16 +2276,6 @@ static void last_good_file_writes(void) {
 	last_good_run(last_good_file_writes_engine);
 }
 
-/* Confirms the last answer like a TLS handshake with one of its addresses. */
-static void last_good_confirm_by_handshake(last_good_tester_t *t, int connected) {
-	const struct addrinfo *ai;
-	if (!BC_ASSERT_PTR_NOT_NULL(t->results)) return;
-	ai = belle_sip_resolver_results_get_addrinfos(t->results);
-	for (; connected > 0 && ai; --connected)
-		ai = ai->ai_next;
-	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, ai, TRUE);
-}
-
 /* The file must have the address that connected first, but DNS that rotates its answers must not cause writes. */
 static void last_good_file_after_failover_engine(unsigned char dns_engine) {
 	last_good_tester_t *t = last_good_tester_new(dns_engine);
@@ -2288,6 +2349,356 @@ static void last_good_localhost(void) {
 	last_good_run(last_good_localhost_engine);
 }
 
+/* A TURN server found through SRV, on another port than the caller's */
+static void last_good_turn_srv(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	long long confirmed;
+
+	t->service = "turn";
+	t->transport = "udp";
+	last_good_break_dns(t, FakeDnsNxDomain);
+	fake_dns_server_answer(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, 60,
+	                       "443 " LAST_GOOD_SRV_TARGET ",443 " LAST_GOOD_SRV_TARGET2);
+	fake_dns_server_answer(t->dns, LAST_GOOD_SRV_TARGET, FakeDnsA, 60, "192.0.2.1");
+	fake_dns_server_answer(t->dns, LAST_GOOD_SRV_TARGET2, FakeDnsA, 60, "192.0.2.2");
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "192.0.2.1,192.0.2.2", 443, AF_INET);
+	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, NULL, FALSE);
+	confirmed = last_good_read_file_of(t, LAST_GOOD_TURN_SRV, "192.0.2.1:443,192.0.2.2:443");
+
+	/* The log and the results have the name of the host, not the one of the SRV query. */
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.1,192.0.2.2", 443, AF_INET, "failed");
+	if (t->results) BC_ASSERT_STRING_EQUAL(belle_sip_resolver_results_get_name(t->results), t->host);
+	last_good_resolve(t, t->host, 3478, AF_INET6, TRUE);
+	last_good_check_remembered(t, "::ffff:192.0.2.1,::ffff:192.0.2.2", 443, AF_INET6, "failed");
+
+	last_good_resolve_without_answer(t, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.1,192.0.2.2", 443, AF_INET, "timeout");
+	ASSERT_WAITED_3S(t);
+
+	/* Such an answer doesn't confirm itself either. */
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 7200);
+	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, NULL, FALSE);
+	BC_ASSERT_TRUE(last_good_read_file_of(t, LAST_GOOD_TURN_SRV, "192.0.2.1:443,192.0.2.2:443") == confirmed);
+
+	/* Nothing for the host alone, nor for another service or transport */
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, 3478, AF_INET, FALSE);
+	last_good_check_failed(t);
+	t->transport = "tls";
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_failed(t);
+	t->service = "sip";
+	t->transport = "udp";
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_failed(t);
+
+	/* The ports survive a restart. */
+	t->service = "turn";
+	last_good_new_stack(t, 0, 0);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.1,192.0.2.2", 443, AF_INET, "failed");
+
+	/* A fresh answer wins. Another port alone is a change, which is saved at once. */
+	fake_dns_server_answer(t->dns, LAST_GOOD_TURN_SRV, FakeDnsSRV, 60,
+	                       "444 " LAST_GOOD_SRV_TARGET ",443 " LAST_GOOD_SRV_TARGET2);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	if (t->results) BC_ASSERT_FALSE(belle_sip_resolver_results_is_remembered(t->results));
+	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, NULL, FALSE);
+	last_good_read_file_of(t, LAST_GOOD_TURN_SRV, "192.0.2.1:444,192.0.2.2:443");
+	last_good_tester_destroy(t);
+}
+
+/* The host itself has a remembered address too. The one of the SRV records is used if there is any, even when it's
+ * older: its port is the right one. */
+static void last_good_turn_srv_and_host(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	long long now = (long long)time(NULL);
+	char content[512];
+
+	t->service = "turn";
+	t->transport = "udp";
+	last_good_break_dns(t, FakeDnsNxDomain);
+	snprintf(content, sizeof(content), LAST_GOOD_HEADER "%s %lld 192.0.2.9\n%s %lld 192.0.2.1:443\n", t->host,
+	         now - 200, LAST_GOOD_TURN_SRV, now - 100);
+	last_good_write_file(t, content);
+	last_good_new_stack(t, 0, 0);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.1", 443, AF_INET, "failed");
+	last_good_check_age(t, 100);
+	last_good_resolve(t, t->host, 3478, AF_INET, FALSE);
+	last_good_check_remembered(t, "192.0.2.9", 3478, AF_INET, "failed");
+
+	/* On another network, DNS gives the address of the host but no SRV records. This answer is confirmed, as NatPolicy
+	 * does at once, but it must not displace the one that came from SRV. */
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "192.0.2.8");
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "192.0.2.8", 3478, AF_INET);
+	belle_sip_stack_dns_last_good_confirm(t->stack, t->results, NULL, FALSE);
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.1", 443, AF_INET, "failed");
+	last_good_check_age(t, 100);
+	last_good_resolve(t, t->host, 3478, AF_INET, FALSE);
+	last_good_check_remembered(t, "192.0.2.8", 3478, AF_INET, "failed");
+	last_good_check_age(t, 0);
+
+	/* The one of the host is used when the one that came from SRV is too old. */
+	now = (long long)time(NULL);
+	snprintf(content, sizeof(content), LAST_GOOD_HEADER "%s %lld 192.0.2.9\n%s %lld 192.0.2.1:443\n", t->host,
+	         now - 100, LAST_GOOD_TURN_SRV, now - 86400 - 100);
+	last_good_write_file(t, content);
+	last_good_new_stack(t, 0, 0);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_remembered(t, "192.0.2.9", 3478, AF_INET, "failed");
+	last_good_check_age(t, 100);
+
+	/* A fresh address of the host is better than a remembered one when the SRV answer is missing. */
+	last_good_break_dns(t, FakeDnsDrop);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "198.51.100.1");
+	fake_dns_server_set_delay(t->dns, LAST_GOOD_HOST, FakeDnsA, 1000);
+	last_good_resolve(t, t->host, 3478, AF_INET, TRUE);
+	last_good_check_fresh(t, "198.51.100.1", 3478, AF_INET);
+	ASSERT_WAITED_3S(t);
+	last_good_tester_destroy(t);
+}
+
+/* On an IPv6-only network, iOS connects with the NAT64 form of a remembered IPv4 address, which it gives first. */
+static void last_good_nat64(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	const char *connected[] = {"64:ff9b::198.51.100.1", "64:ff9b::192.0.2.2"};
+	int i;
+
+	last_good_confirm(t, "192.0.2.1,192.0.2.2", AF_INET, 0);
+	last_good_break_dns(t, FakeDnsNxDomain);
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 5000);
+	for (i = 0; i < 2; ++i) {
+		struct addrinfo *ai = bctbx_ip_address_to_addrinfo(AF_INET6, SOCK_STREAM, connected[i], LAST_GOOD_PORT);
+		last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+		last_good_check_remembered(t, "::ffff:192.0.2.1,::ffff:192.0.2.2", LAST_GOOD_PORT, AF_INET6, "failed");
+		/* The handshake with another address, which DNS64 has just given, tells nothing about the remembered ones. */
+		last_good_check_age(t, 5000);
+		if (!BC_ASSERT_PTR_NOT_NULL(ai)) break;
+		belle_sip_stack_dns_last_good_confirm(t->stack, t->results, ai, TRUE);
+		bctbx_freeaddrinfo(ai);
+	}
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET6, FALSE);
+	last_good_check_remembered(t, "::ffff:192.0.2.2,::ffff:192.0.2.1", LAST_GOOD_PORT, AF_INET6, "failed");
+	last_good_check_age(t, 0);
+	last_good_tester_destroy(t);
+}
+
+/* The longest valid line isn't taken for a damaged one. */
+static void last_good_longest_line(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	char content[1024];
+	size_t length;
+	int i;
+
+	snprintf(content, sizeof(content), LAST_GOOD_HEADER "%s %lld 192.0.2.1\n%0255d 9223372036854775807", t->host,
+	         (long long)time(NULL), 1);
+	for (i = 0; i < 8; ++i) {
+		length = strlen(content);
+		snprintf(content + length, sizeof(content) - length, "%c255.255.255.%d:65535", i == 0 ? ' ' : ',', 240 + i);
+	}
+	length = strlen(content);
+	snprintf(content + length, sizeof(content) - length, "\n");
+	last_good_write_file(t, content);
+	last_good_new_stack(t, 0, 0);
+	last_good_break_dns(t, FakeDnsNxDomain);
+	last_good_resolve(t, t->host, LAST_GOOD_PORT, AF_INET, FALSE);
+	last_good_check_remembered(t, "192.0.2.1", LAST_GOOD_PORT, AF_INET, "failed");
+	last_good_tester_destroy(t);
+}
+
+/* A socket on a free port of 127.0.0.1. A TCP one refuses the connections until listen() is called. */
+static bctbx_socket_t last_good_bind(int type, int *port) {
+	struct sockaddr_in addr;
+	socklen_t addrlen = sizeof(addr);
+	bctbx_socket_t sock = bctbx_socket(AF_INET, type, 0);
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	BC_ASSERT_EQUAL(bctbx_bind(sock, (struct sockaddr *)&addr, sizeof(addr)), 0, int, "%d");
+	BC_ASSERT_EQUAL(bctbx_getsockname(sock, (struct sockaddr *)&addr, &addrlen), 0, int, "%d");
+	*port = ntohs(addr.sin_port);
+	return sock;
+}
+
+/* Returns a new SIP channel to the host, which has started its lookup. */
+static belle_sip_channel_t *
+last_good_open_channel(last_good_tester_t *t, belle_sip_provider_t *provider, const char *transport, int port) {
+	belle_sip_hop_t *hop = belle_sip_hop_new(transport, NULL, t->host, port);
+	belle_sip_channel_t *channel;
+
+	belle_sip_object_ref(hop);
+	hop->port_is_explicit = TRUE; /* no SRV */
+	belle_sip_provider_clean_channels(provider);
+	channel = belle_sip_provider_get_channel(provider, hop);
+	belle_sip_object_ref(channel);
+	belle_sip_object_unref(hop);
+	belle_sip_channel_prepare(channel);
+	return channel;
+}
+
+static void
+last_good_wait_for_state(last_good_tester_t *t, belle_sip_channel_t *channel, belle_sip_channel_state_t state) {
+	uint64_t end = belle_sip_time_ms() + 10000;
+	while (belle_sip_channel_get_state(channel) != state && belle_sip_time_ms() < end)
+		belle_sip_stack_sleep(t->stack, 1);
+	BC_ASSERT_STRING_EQUAL(belle_sip_channel_state_to_string(belle_sip_channel_get_state(channel)),
+	                       belle_sip_channel_state_to_string(state));
+}
+
+/* Same as the end of the DNS TTL timer, without the wait. */
+static void last_good_expire_dns_ttl(belle_sip_channel_t *channel) {
+	if (channel->dns_ttl_timer) belle_sip_main_loop_remove_source(channel->stack->ml, channel->dns_ttl_timer);
+	channel->dns_ttl_timedout = TRUE;
+}
+
+/* An address that DNS gives is remembered only once a connection with it is established. */
+static void last_good_tcp_channel(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	belle_sip_provider_t *provider = belle_sip_stack_create_provider(
+	    t->stack,
+	    belle_sip_stack_create_listening_point(t->stack, "127.0.0.1", BELLE_SIP_LISTENING_POINT_DONT_BIND, "TCP"));
+	belle_sip_channel_t *channel;
+	long long confirmed;
+	int port = 0;
+	bctbx_socket_t server = last_good_bind(SOCK_STREAM, &port);
+
+	last_good_confirm(t, "192.0.2.1", AF_INET, 0);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "127.0.0.1");
+	channel = last_good_open_channel(t, provider, "TCP", port);
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_ERROR);
+	last_good_read_file(t, "192.0.2.1");
+	belle_sip_stack_sleep(t->stack, 50); /* the channel notifies its error later */
+	belle_sip_object_unref(channel);
+
+	BC_ASSERT_EQUAL(listen(server, 5), 0, int, "%d");
+	channel = last_good_open_channel(t, provider, "TCP", port);
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+	confirmed = last_good_read_file(t, "127.0.0.1");
+	belle_sip_object_unref(channel);
+
+	/* A new connection with the remembered address doesn't renew it. */
+	belle_sip_stack_set_dns_last_good_time_offset(t->stack, 7200);
+	last_good_break_dns(t, FakeDnsNxDomain);
+	channel = last_good_open_channel(t, provider, "TCP", port);
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+	BC_ASSERT_TRUE(belle_sip_resolver_results_is_remembered(channel->resolver_results));
+	BC_ASSERT_TRUE(last_good_read_file(t, "127.0.0.1") == confirmed);
+	belle_sip_object_unref(channel);
+
+	belle_sip_object_unref(provider);
+	bctbx_socket_close(server);
+	last_good_tester_destroy(t);
+}
+
+/* Over UDP there is no connection: a SIP response tells that the address works. */
+static void last_good_udp_channel(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	belle_sip_listening_point_t *lp =
+	    belle_sip_stack_create_listening_point(t->stack, "127.0.0.1", BELLE_SIP_LISTENING_POINT_RANDOM_PORT, "UDP");
+	belle_sip_provider_t *provider = belle_sip_stack_create_provider(t->stack, lp);
+	belle_sip_channel_t *channel;
+	struct sockaddr_in to;
+	char response[512];
+	int port = 0, i;
+	bctbx_socket_t server = last_good_bind(SOCK_DGRAM, &port);
+
+	last_good_confirm(t, "192.0.2.1", AF_INET, 0);
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "127.0.0.1");
+	channel = last_good_open_channel(t, provider, "UDP", port);
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+	belle_sip_stack_sleep(t->stack, 100);
+	last_good_read_file(t, "192.0.2.1");
+
+	snprintf(response, sizeof(response),
+	         "SIP/2.0 200 OK\r\n"
+	         "Via: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK.lastgood\r\n"
+	         "From: <sip:marie@last-good.example.org>;tag=1\r\n"
+	         "To: <sip:marie@last-good.example.org>;tag=2\r\n"
+	         "Call-ID: lastgood\r\n"
+	         "CSeq: 20 OPTIONS\r\n"
+	         "Content-Length: 0\r\n\r\n",
+	         belle_sip_listening_point_get_port(lp));
+	memset(&to, 0, sizeof(to));
+	to.sin_family = AF_INET;
+	to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	to.sin_port = htons((uint16_t)belle_sip_listening_point_get_port(lp));
+	BC_ASSERT_EQUAL((int)bctbx_sendto(server, response, strlen(response), 0, (struct sockaddr *)&to, sizeof(to)),
+	                (int)strlen(response), int, "%d");
+	belle_sip_stack_sleep(t->stack, 200);
+	last_good_read_file(t, "127.0.0.1");
+
+	/* The channel moves to another address, which never answers. The response of the first one doesn't count for it,
+	 * even when DNS gives it a second time. */
+	fake_dns_server_answer(t->dns, LAST_GOOD_HOST, FakeDnsA, 60, "127.0.0.2");
+	for (i = 0; i < 2; ++i) {
+		last_good_expire_dns_ttl(channel);
+		belle_sip_channel_check_dns_reusability(channel);
+		BC_ASSERT_EQUAL(belle_sip_channel_get_state(channel), BELLE_SIP_CHANNEL_RES_IN_PROGRESS, int, "%d");
+		last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+		last_good_read_file(t, "127.0.0.1");
+	}
+	belle_sip_object_unref(channel);
+
+	belle_sip_object_unref(provider);
+	bctbx_socket_close(server);
+	last_good_tester_destroy(t);
+}
+
+/* A remembered answer can end its short life while the channel still tries to connect with it. A new lookup would then
+ * make the channel ready without a connection. */
+static void last_good_lookup_while_connecting(void) {
+	last_good_tester_t *t = last_good_tester_new(BELLE_SIP_DNS_DNS_C);
+	belle_sip_provider_t *provider = belle_sip_stack_create_provider(
+	    t->stack,
+	    belle_sip_stack_create_listening_point(t->stack, "127.0.0.1", BELLE_SIP_LISTENING_POINT_DONT_BIND, "TCP"));
+	belle_sip_channel_t *channel;
+	struct timeval timeout = {1, 0};
+	fd_set set;
+	int port = 0, queries;
+	bctbx_socket_t server = last_good_bind(SOCK_STREAM, &port);
+
+	BC_ASSERT_EQUAL(listen(server, 5), 0, int, "%d");
+	last_good_confirm(t, "127.0.0.1", AF_INET, 0);
+
+	/* The lookup fails at once, so the channel is connecting before the main loop runs. */
+	belle_sip_stack_set_resolver_send_error(t->stack, -1);
+	channel = last_good_open_channel(t, provider, "TCP", port);
+	belle_sip_stack_set_resolver_send_error(t->stack, 0);
+	BC_ASSERT_EQUAL(belle_sip_channel_get_state(channel), BELLE_SIP_CHANNEL_CONNECTING, int, "%d");
+	BC_ASSERT_TRUE(belle_sip_resolver_results_is_remembered(channel->resolver_results));
+
+	queries = fake_dns_server_get_query_count(t->dns, LAST_GOOD_HOST, FakeDnsA);
+	last_good_expire_dns_ttl(channel);
+	belle_sip_channel_check_dns_reusability(channel);
+	BC_ASSERT_EQUAL(belle_sip_channel_get_state(channel), BELLE_SIP_CHANNEL_CONNECTING, int, "%d");
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+	belle_sip_stack_sleep(t->stack, 200);
+	BC_ASSERT_EQUAL(fake_dns_server_get_query_count(t->dns, LAST_GOOD_HOST, FakeDnsA), queries, int, "%d");
+	FD_ZERO(&set);
+	FD_SET(server, &set);
+	BC_ASSERT_EQUAL(select((int)server + 1, &set, NULL, NULL, &timeout), 1, int, "%d");
+
+	/* Once it's connected, the next check looks the host up. */
+	belle_sip_channel_check_dns_reusability(channel);
+	BC_ASSERT_EQUAL(belle_sip_channel_get_state(channel), BELLE_SIP_CHANNEL_RES_IN_PROGRESS, int, "%d");
+	last_good_wait_for_state(t, channel, BELLE_SIP_CHANNEL_READY);
+	BC_ASSERT_GREATER(fake_dns_server_get_query_count(t->dns, LAST_GOOD_HOST, FakeDnsA), queries + 1, int, "%d");
+	BC_ASSERT_FALSE(belle_sip_resolver_results_is_remembered(channel->resolver_results));
+	belle_sip_object_unref(channel);
+
+	belle_sip_object_unref(provider);
+	bctbx_socket_close(server);
+	last_good_tester_destroy(t);
+}
+
 static test_t resolver_tests[] = {
     TEST_NO_TAG("A query (IPv4)", ipv4_a_query),
     TEST_NO_TAG("A query (IPv4) with CNAME", ipv4_cname_a_query),
@@ -2348,6 +2759,13 @@ static test_t resolver_tests[] = {
     TEST_NO_TAG("DNS last good: file writes", last_good_file_writes),
     TEST_NO_TAG("DNS last good: file after a failover", last_good_file_after_failover),
     TEST_NO_TAG("DNS last good: localhost", last_good_localhost),
+    TEST_NO_TAG("DNS last good: TURN server found through SRV", last_good_turn_srv),
+    TEST_NO_TAG("DNS last good: TURN server found through SRV and its host", last_good_turn_srv_and_host),
+    TEST_NO_TAG("DNS last good: NAT64", last_good_nat64),
+    TEST_NO_TAG("DNS last good: longest line", last_good_longest_line),
+    TEST_NO_TAG("DNS last good: TCP channel", last_good_tcp_channel),
+    TEST_NO_TAG("DNS last good: UDP channel", last_good_udp_channel),
+    TEST_NO_TAG("DNS last good: lookup while connecting", last_good_lookup_while_connecting),
 #ifdef HAVE_MDNS
     TEST_NO_TAG("MDNS query", mdns_query),
     TEST_NO_TAG("MDNS query with ipv6", mdns_query_ipv6),
